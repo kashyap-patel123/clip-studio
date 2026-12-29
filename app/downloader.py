@@ -139,6 +139,17 @@ def _friendly(err, rate_limited=False):
             "Attach your browser cookies.txt below — this is exactly the fix. "
             f"Underlying error: {msg}"
         )
+    if re.search(
+        r"not made this video available in your country|geo.restrict|geo-block",
+        msg,
+        re.I,
+    ):
+        return (
+            "This video is geo-restricted and our server is outside India. "
+            "(1) Upload the video file instead — your phone can download it fine, "
+            "(2) for links, host the app on an India-region server (Oracle Cloud "
+            f"Mumbai has a free tier). Underlying error: {msg}"
+        )
     if rate_limited or "429" in msg or "403" in msg:
         return _RATE_LIMIT_MSG + f" Underlying error: {msg}"
     return f"Could not download that link. Underlying error: {msg} — uploading the video file always works."
@@ -185,6 +196,10 @@ def _ytdlp(url, workdir, cb, clients=None, cookies_path=None):
         "skip_unavailable_fragments": True,
         "sleep_interval": 1,
         "max_sleep_interval": 3,
+        # hint an Indian egress for geo-restricted uploads (best-effort:
+        # works on some sites; the reliable fix is hosting closer to India)
+        "geo_bypass": True,
+        "geo_bypass_country": "IN",
     }
     if cookies_path and os.path.exists(cookies_path):
         opts["cookiefile"] = cookies_path
@@ -220,7 +235,8 @@ def _invidious_instances():
                         hosts.append(base)
     except Exception:  # noqa: BLE001 - discovery is best-effort
         pass
-    return hosts[:8]
+    # more instances = better odds one egresses from a country the video allows
+    return hosts[:14]
 
 
 def _invidious(url, workdir, cb):
