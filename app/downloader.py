@@ -1,9 +1,10 @@
 """Download a video from a pasted link (yt-dlp platforms or direct file URL).
 
 Cloud servers get rate-limited (HTTP 429) by YouTube/Facebook more often than
-home connections, so this retries across several yt-dlp player clients with
-backoff, and optionally uses the user's own browser cookies (cookies.txt) —
-which makes the request look like a normal browser session.
+home connections, so this rotates several yt-dlp player clients with backoff,
+falls back to public Invidious mirrors for YouTube, and optionally uses the
+user's own browser cookies (cookies.txt) — which makes requests look like a
+normal browser session.
 """
 import glob
 import os
@@ -25,15 +26,27 @@ _UA = (
 _CLIENT_ATTEMPTS = [
     None,                          # yt-dlp defaults
     ["android"],                   # Android app API — usually unthrottled
+    ["web_embedded"],              # embedded player — fewest bot checks
     ["ios", "web_embedded"],       # iOS / embedded web player
     ["tv", "web"],                 # TV / desktop web player
+    ["mweb"],                      # mobile web player
+    ["android_vr"],                # VR app API — rarely rate-limited
+]
+
+# free public Invidious instances as an extra YouTube route (they egress from
+# their own IPs, which are not throttled the same way as ours)
+_INVIDIOUS = [
+    "https://inv.nadeko.net",
+    "https://yewtu.be",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.f5.si",
 ]
 
 _RATE_LIMIT_MSG = (
     "The site is rate-limiting this server (HTTP 429). Fixes that work: "
-    "(1) upload the video file instead — always works, "
-    "(2) paste a direct .mp4 link, "
-    "(3) attach your browser cookies.txt below, "
+    "(1) attach your browser cookies.txt below — biggest improvement, "
+    "(2) upload the video file instead — always works, "
+    "(3) paste a direct .mp4 link, "
     "(4) wait 10–30 minutes and retry."
 )
 
@@ -64,6 +77,7 @@ def download(url, workdir, progress=None, cookies_path=None):
 
     # 1) yt-dlp handles YouTube / Facebook / Instagram / TikTok / X / etc.
     last_err = None
+    rate_limited = False
     for i, clients in enumerate(_CLIENT_ATTEMPTS):
         try:
             path = _ytdlp(url, workdir, cb, clients, cookies_path)
@@ -72,34 +86,70 @@ def download(url, workdir, progress=None, cookies_path=None):
         except Exception as exc:  # noqa: BLE001
             last_err = exc
             msg = str(exc)
-            rate_limited = "429" in msg or "Too Many" in msg or "403" in msg
+            hit = "429" in msg or "Too Many" in msg or "403" in msg
+            rate_limited = rate_limited or hit
             if i < len(_CLIENT_ATTEMPTS) - 1:
-                # back off longer when the site is throttling us
-                time.sleep(4 if rate_limited else 1.5)
-            elif rate_limited:
-                raise DownloadError(_RATE_LIMIT_MSG) from exc
+                time.sleep(4 if hit else 1.5)  # back off when throttled
 
-    # 2) direct file URL (e.g. a raw .mp4 link)
+    # 2) YouTube via free public Invidious mirrors (different egress IPs)
+    if _youtube_id(url):
+        try:
+            path = _invidious(url, workdir, cb)
+            if path:
+                return path
+        except Exception:  # noqa: BLE001 - instances come and go
+            pass
+
+    # 3) direct file URL (e.g. a raw .mp4 link)
     try:
         path = _direct(url, workdir, cb)
         if path:
             return path
-    except DownloadError:
+    except DownloadError as exc:
+        if "429" in str(exc):
+            raise DownloadError(_RATE_LIMIT_MSG) from exc
         raise
     except Exception as exc:  # noqa: BLE001
         if "429" in str(exc):
             raise DownloadError(_RATE_LIMIT_MSG) from exc
 
+    if rate_limited:
+        raise DownloadError(_friendly(last_err, rate_limited=True))
     if last_err:
-        raise DownloadError(
-            f"Could not download that link ({last_err}). "
-            "Upload the video file instead, or paste a direct .mp4 URL."
-        )
+        raise DownloadError(_friendly(last_err))
     raise DownloadError(
         "Could not download that link. Use a public video page "
         "(YouTube, Facebook, Instagram, TikTok…) or a direct .mp4 URL — "
         "or upload the video file directly (always works)."
     )
+
+
+def _friendly(err, rate_limited=False):
+    """Turn the raw yt-dlp error into an actionable message (keeps the cause)."""
+    msg = str(err).strip().replace("\n", " ")
+    if len(msg) > 220:
+        msg = msg[:220] + "…"
+    if re.search(
+        r"confirm you'?re not a bot|sign in to confirm|login required|authentication",
+        msg,
+        re.I,
+    ):
+        return (
+            "YouTube wants a signed-in session (bot check). "
+            "Attach your browser cookies.txt below — this is exactly the fix. "
+            f"Underlying error: {msg}"
+        )
+    if rate_limited or "429" in msg or "403" in msg:
+        return _RATE_LIMIT_MSG + f" Underlying error: {msg}"
+    return f"Could not download that link. Underlying error: {msg} — uploading the video file always works."
+
+
+def _youtube_id(url):
+    m = re.search(
+        r"(?:youtube\.com/(?:watch\?v=|shorts/|embed/|live/)|youtu\.be/)([\w-]{11})",
+        url,
+    )
+    return m.group(1) if m else None
 
 
 def _ytdlp(url, workdir, cb, clients=None, cookies_path=None):
@@ -133,7 +183,6 @@ def _ytdlp(url, workdir, cb, clients=None, cookies_path=None):
         "retries": 3,
         "fragment_retries": 3,
         "skip_unavailable_fragments": True,
-        # gentle pacing so we look less like a bot
         "sleep_interval": 1,
         "max_sleep_interval": 3,
     }
@@ -145,10 +194,130 @@ def _ytdlp(url, workdir, cb, clients=None, cookies_path=None):
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
 
-    files = sorted(glob.glob(base + ".*"), key=os.path.getmtime, reverse=True)
-    for f in files:
-        if os.path.splitext(f)[1].lower() in _VIDEO_EXT and os.path.getsize(f) > 1024:
-            return f
+    return _pick_downloaded(base)
+
+
+def _invidious_instances():
+    """Static list + live discovery of healthy public instances."""
+    hosts = list(_INVIDIOUS)
+    try:
+        r = requests.get(
+            "https://api.invidious.io/instances.json?sort_by=health",
+            headers={"User-Agent": _UA},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            for item in r.json():
+                if (
+                    isinstance(item, list)
+                    and len(item) > 1
+                    and isinstance(item[1], dict)
+                    and item[1].get("type") == "https"
+                ):
+                    host = item[0]
+                    base = host if host.startswith("http") else "https://" + host
+                    if base not in hosts:
+                        hosts.append(base)
+    except Exception:  # noqa: BLE001 - discovery is best-effort
+        pass
+    return hosts[:8]
+
+
+def _invidious(url, workdir, cb):
+    """Fetch YouTube streams through free public Invidious instances."""
+    vid = _youtube_id(url)
+    if not vid:
+        return None
+    cb(3, "Trying public video mirrors…")
+
+    for inst in _invidious_instances():
+        try:
+            r = requests.get(
+                f"{inst}/api/v1/videos/{vid}",
+                headers={"User-Agent": _UA},
+                timeout=20,
+            )
+            if r.status_code != 200:
+                continue
+            data = r.json()
+
+            # progressive (video+audio) mp4 streams: "formats" or "formatStreams"
+            streams = list(data.get("formats") or []) + list(
+                data.get("formatStreams") or []
+            )
+            cands = []
+            for fmt in streams:
+                src = fmt.get("url")
+                if not src:
+                    continue
+                raw_h = fmt.get("height")
+                if raw_h is None and isinstance(fmt.get("resolution"), str):
+                    raw_h = fmt["resolution"].replace("p", "").split(" ")[0]
+                try:
+                    height = int(raw_h)
+                except (TypeError, ValueError):
+                    height = 0
+                if height > 1080:
+                    continue
+                is_mp4 = fmt.get("container") == "mp4" or "mp4" in str(
+                    fmt.get("type") or ""
+                )
+                cands.append((0 if is_mp4 else 1, -height, src))
+
+            if cands:
+                cands.sort()
+                with requests.get(
+                    cands[0][2],
+                    headers={"User-Agent": _UA},
+                    timeout=60,
+                    stream=True,
+                ) as resp:
+                    if resp.status_code == 200:
+                        cb(5, "Downloading video via mirror…")
+                        path = _save_response(resp, workdir, cb, source_url=cands[0][2])
+                        if path:
+                            return path
+
+            # last resort on this instance: HLS playlist (has audio too)
+            hls = data.get("hlsUrl")
+            if hls:
+                if hls.startswith("/"):
+                    hls = inst + hls
+                cb(6, "Downloading video via mirror (HLS)…")
+                path = _ffmpeg_fetch(hls, workdir)
+                if path:
+                    return path
+        except Exception:  # noqa: BLE001 - dead instance, try the next one
+            continue
+    return None
+
+
+def _ffmpeg_fetch(url, workdir):
+    """Grab an HLS stream with ffmpeg (stream copy — no re-encode)."""
+    import subprocess
+
+    out = os.path.join(workdir, "source.mp4")
+    try:
+        proc = subprocess.run(
+            [
+                config.ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error",
+                "-i", url, "-c", "copy", "-bsf:a", "aac_adtstoasc", out,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=600,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if proc.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 4096:
+        return out
+    if os.path.exists(out):
+        try:
+            os.remove(out)
+        except OSError:
+            pass
     return None
 
 
@@ -159,35 +328,48 @@ def _direct(url, workdir, cb):
             raise DownloadError(_RATE_LIMIT_MSG)
         if resp.status_code != 200:
             raise DownloadError(f"Link returned HTTP {resp.status_code}.")
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        clen = int(resp.headers.get("Content-Length") or 0)
-        if "text/html" in ctype:
-            raise DownloadError(
-                "That link opens a web page, not a video file. "
-                "Paste a direct video URL or a supported platform link."
-            )
-        if clen > _MAX_DIRECT_BYTES:
-            raise DownloadError("Video is larger than the 600 MB limit.")
+        return _save_response(resp, workdir, cb, source_url=url)
 
-        ext = ".mp4"
-        m = re.search(r"\.(mp4|mov|mkv|webm|m4v|avi|3gp)(?:$|[?#])", url, re.I)
-        if m:
-            ext = "." + m.group(1).lower()
-        elif "video/" in ctype:
-            ext = "." + ctype.split("video/", 1)[1].split(";")[0].split("+")[0]
 
-        out = os.path.join(workdir, "source" + ext)
-        done = 0
-        with open(out, "wb") as fh:
-            for chunk in resp.iter_content(1024 * 256):
-                if not chunk:
-                    break
-                fh.write(chunk)
-                done += len(chunk)
-                if clen:
-                    cb(1 + int(done / clen * 13), f"Downloading video… {int(done / clen * 100)}%")
-                if done > _MAX_DIRECT_BYTES:
-                    raise DownloadError("Video is larger than the 600 MB limit.")
-    if os.path.getsize(out) < 1024:
-        raise DownloadError("Downloaded file is empty or invalid.")
+def _save_response(resp, workdir, cb, source_url=""):
+    """Stream an open response to disk; returns the path or None."""
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    clen = int(resp.headers.get("Content-Length") or 0)
+    if "text/html" in ctype:
+        raise DownloadError(
+            "That link opens a web page, not a video file. "
+            "Paste a direct video URL or a supported platform link."
+        )
+    if clen > _MAX_DIRECT_BYTES:
+        raise DownloadError("Video is larger than the 600 MB limit.")
+
+    ext = ".mp4"
+    m = re.search(r"\.(mp4|mov|mkv|webm|m4v|avi|3gp)(?:$|[?#])", source_url, re.I)
+    if m:
+        ext = "." + m.group(1).lower()
+    elif "video/" in ctype:
+        ext = "." + ctype.split("video/", 1)[1].split(";")[0].split("+")[0]
+
+    out = os.path.join(workdir, "source" + ext)
+    done = 0
+    with open(out, "wb") as fh:
+        for chunk in resp.iter_content(1024 * 256):
+            if not chunk:
+                break
+            fh.write(chunk)
+            done += len(chunk)
+            if clen:
+                cb(1 + int(done / clen * 13), f"Downloading video… {int(done / clen * 100)}%")
+            if done > _MAX_DIRECT_BYTES:
+                raise DownloadError("Video is larger than the 600 MB limit.")
+    if done < 1024:
+        return None
     return out
+
+
+def _pick_downloaded(base):
+    files = sorted(glob.glob(base + ".*"), key=os.path.getmtime, reverse=True)
+    for f in files:
+        if os.path.splitext(f)[1].lower() in _VIDEO_EXT and os.path.getsize(f) > 1024:
+            return f
+    return None
