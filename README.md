@@ -30,6 +30,28 @@ subtitles are skipped with a warning.
 Optional environment overrides: `GROQ_CHAT_MODEL` (default `llama-3.3-70b-versatile`),
 `GROQ_WHISPER_MODEL` (default `whisper-large-v3-turbo`), `GROQ_BASE_URL`.
 
+## Deploy free on Render
+
+The repo ships a `Dockerfile` + `render.yaml` blueprint, so deployment is click-only:
+
+1. Push this repo to your **personal GitHub** account (see `.gitignore` — `.env` is never uploaded).
+2. Go to https://dashboard.render.com → **New → Blueprint** → connect your GitHub repo.
+3. Render reads `render.yaml` and creates the web service (Docker, free plan).
+4. After the first deploy, open **Environment → add `GROQ_API_KEY`** → paste your Groq key → **Save** (redeploys automatically).
+5. Open the `*.onrender.com` URL and test.
+
+Notes for the free plan:
+- `ENCODE_PRESET=veryfast` keeps encoding inside the 512 MB RAM limit (set to `medium` on paid plans for best quality).
+- The instance sleeps after ~15 min idle; first visit after sleep takes ~30 s (cold start).
+- Files in `uploads/` are ephemeral — outputs are streamed/downloaded right after processing.
+
+## Deploy with Docker locally
+
+```powershell
+docker build -t clip-studio .
+docker run -p 10000:10000 -e GROQ_API_KEY=gsk_... clip-studio
+```
+
 ## Usage
 
 1. Open http://127.0.0.1:5000

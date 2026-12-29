@@ -30,10 +30,11 @@ def probe_video(path):
 
 
 def _has_audio_stream(path):
-    import imageio_ffmpeg
     import subprocess
 
-    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    from . import config
+
+    ff = config.ffmpeg_exe()
     proc = subprocess.run(
         [ff, "-hide_banner", "-i", path],
         capture_output=True,

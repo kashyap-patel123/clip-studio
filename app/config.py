@@ -52,11 +52,47 @@ GROQ_WHISPER_MODEL = os.environ.get("GROQ_WHISPER_MODEL", "whisper-large-v3-turb
 WHISPER_LANGUAGE_CODES = {"hi": "hi", "en": "en", "hinglish": None}
 
 # ---------------------------------------------------------------- fonts
+# ---------------------------------------------------------------- fonts
+# Windows fonts locally, bundled Noto/Liberation fonts inside the Docker image
 FONT_DIR = r"C:\Windows\Fonts"
-DEVANAGARI_BOLD = os.path.join(FONT_DIR, "NirmalaB.ttf")
-DEVANAGARI_REGULAR = os.path.join(FONT_DIR, "Nirmala.ttf")
-LATIN_BOLD = os.path.join(FONT_DIR, "arialbd.ttf")
-LATIN_REGULAR = os.path.join(FONT_DIR, "arial.ttf")
+DEVANAGARI_BOLD_CANDIDATES = [
+    os.path.join(FONT_DIR, "NirmalaB.ttf"),
+    "/app/fonts/NotoSansDevanagari-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Bold.ttf",
+]
+DEVANAGARI_REGULAR_CANDIDATES = [
+    os.path.join(FONT_DIR, "Nirmala.ttf"),
+    "/app/fonts/NotoSansDevanagari-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+]
+LATIN_BOLD_CANDIDATES = [
+    os.path.join(FONT_DIR, "arialbd.ttf"),
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+LATIN_REGULAR_CANDIDATES = [
+    os.path.join(FONT_DIR, "arial.ttf"),
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+
+
+def find_font(candidates):
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def ffmpeg_exe():
+    """Prefer the system ffmpeg (full build with libass), else the pip binary."""
+    import shutil
+
+    import imageio_ffmpeg
+
+    return shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+
 
 # overlay geometry (1080x1080 frame)
 HEADER_FONT_MAX = 62
@@ -65,5 +101,6 @@ OVERLAY_PADDING_X = 48
 OVERLAY_PADDING_Y = 24
 MAX_OVERLAY_HEIGHT = 210   # never taller than this in the 1080 frame
 
-SUBTITLE_FONT = "Arial"
+SUBTITLE_FONT = os.environ.get("SUBTITLE_FONT", "Arial")
 SUBTITLE_FONT_SIZE = 50
+ENCODE_PRESET = os.environ.get("ENCODE_PRESET", "medium")  # use veryfast on 512 MB hosts

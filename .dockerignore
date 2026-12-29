@@ -1,0 +1,10 @@
+.env
+uploads/
+output/
+__pycache__/
+*.py[cod]
+.git/
+.gitignore
+.vscode/
+.idea/
+*.mp4

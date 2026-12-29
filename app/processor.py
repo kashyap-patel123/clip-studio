@@ -4,11 +4,9 @@ import os
 import re
 import subprocess
 
-import imageio_ffmpeg
-
 from . import config, face, groq_client, jobs, overlays, subtitles, textgen
 
-FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+FFMPEG = config.ffmpeg_exe()
 
 
 def _parse_intervals(raw):
@@ -198,7 +196,7 @@ def process(job_id, video_path, settings):
     else:
         cmd += ["-an"]
     cmd += [
-        "-c:v", "libx264", "-preset", "medium", "-crf", str(settings.get("crf", 18)),
+        "-c:v", "libx264", "-preset", config.ENCODE_PRESET, "-crf", str(settings.get("crf", 18)),
         "-pix_fmt", "yuv420p", "-r", f"{info['fps']:.3f}",
         "-movflags", "+faststart", out_path,
     ]

@@ -1,0 +1,14 @@
+# Render Blueprint — deploys the whole app as a Docker web service
+services:
+  - type: web
+    name: clip-studio
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false          # paste your key in the Render dashboard after creating the service
+      - key: SUBTITLE_FONT
+        value: "Liberation Sans"
+      - key: ENCODE_PRESET
+        value: veryfast

@@ -1,6 +1,4 @@
 """Static Hindi header / footer overlay rendering (HarfBuzz-shaped)."""
-import os
-
 from PIL import Image, ImageDraw
 
 from . import config, shaping
@@ -14,8 +12,14 @@ _FOOTER_ACCENT = (0, 200, 255, 255)
 
 
 def _font_path():
-    for path in (config.DEVANAGARI_BOLD, config.LATIN_BOLD, config.DEVANAGARI_REGULAR):
-        if os.path.exists(path):
+    for candidates in (
+        config.DEVANAGARI_BOLD_CANDIDATES,
+        config.LATIN_BOLD_CANDIDATES,
+        config.DEVANAGARI_REGULAR_CANDIDATES,
+        config.LATIN_REGULAR_CANDIDATES,
+    ):
+        path = config.find_font(candidates)
+        if path:
             return path
     raise RuntimeError("No usable TrueType font found for overlay text.")
 
