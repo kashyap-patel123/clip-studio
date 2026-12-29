@@ -50,13 +50,24 @@ def download(url, workdir, progress=None):
         pass
 
     # 2) direct file URL (e.g. a raw .mp4 link)
-    path = _direct(url, workdir, cb)
-    if path:
-        return path
+    try:
+        path = _direct(url, workdir, cb)
+        if path:
+            return path
+    except DownloadError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if "429" in str(exc):
+            raise DownloadError(
+                "The site returned HTTP 429 (rate limit) — it is blocking or "
+                "throttling this server. Wait a few minutes and retry, paste a "
+                "direct .mp4 link, or upload the video file instead."
+            ) from exc
 
     raise DownloadError(
         "Could not download that link. Use a public video page "
-        "(YouTube, Facebook, Instagram, TikTok…) or a direct .mp4 URL."
+        "(YouTube, Facebook, Instagram, TikTok…) or a direct .mp4 URL — "
+        "or upload the video file directly (always works)."
     )
 
 
@@ -110,6 +121,12 @@ def _ytdlp(url, workdir, cb):
 def _direct(url, workdir, cb):
     headers = {"User-Agent": _UA}
     with requests.get(url, stream=True, timeout=60, headers=headers) as resp:
+        if resp.status_code == 429:
+            raise DownloadError(
+                "The site returned HTTP 429 (rate limit) — it is blocking or "
+                "throttling this server. Wait a few minutes and retry, paste a "
+                "direct .mp4 link, or upload the video file instead."
+            )
         if resp.status_code != 200:
             raise DownloadError(f"Link returned HTTP {resp.status_code}.")
         ctype = (resp.headers.get("Content-Type") or "").lower()
