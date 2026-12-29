@@ -62,6 +62,13 @@ def validate_url(url):
     return url
 
 
+def _proxies():
+    """Optional egress proxy (PROXY_URL) for geo-restricted/throttled fetches."""
+    if config.PROXY_URL:
+        return {"http": config.PROXY_URL, "https": config.PROXY_URL}
+    return None
+
+
 def download(url, workdir, progress=None, cookies_path=None):
     """Fetch the video into workdir; returns the local file path.
 
@@ -203,6 +210,8 @@ def _ytdlp(url, workdir, cb, clients=None, cookies_path=None):
     }
     if cookies_path and os.path.exists(cookies_path):
         opts["cookiefile"] = cookies_path
+    if config.PROXY_URL:
+        opts["proxy"] = config.PROXY_URL
     if clients:
         opts["extractor_args"] = {"youtube": {"player_client": clients}}
 
@@ -219,6 +228,7 @@ def _invidious_instances():
         r = requests.get(
             "https://api.invidious.io/instances.json?sort_by=health",
             headers={"User-Agent": _UA},
+            proxies=_proxies(),
             timeout=15,
         )
         if r.status_code == 200:
@@ -251,6 +261,7 @@ def _invidious(url, workdir, cb):
             r = requests.get(
                 f"{inst}/api/v1/videos/{vid}",
                 headers={"User-Agent": _UA},
+                proxies=_proxies(),
                 timeout=20,
             )
             if r.status_code != 200:
@@ -285,6 +296,7 @@ def _invidious(url, workdir, cb):
                 with requests.get(
                     cands[0][2],
                     headers={"User-Agent": _UA},
+                    proxies=_proxies(),
                     timeout=60,
                     stream=True,
                 ) as resp:
@@ -313,6 +325,9 @@ def _ffmpeg_fetch(url, workdir):
     import subprocess
 
     out = os.path.join(workdir, "source.mp4")
+    env = dict(os.environ)
+    if config.PROXY_URL:
+        env["http_proxy"] = env["https_proxy"] = config.PROXY_URL
     try:
         proc = subprocess.run(
             [
@@ -324,6 +339,7 @@ def _ffmpeg_fetch(url, workdir):
             encoding="utf-8",
             errors="ignore",
             timeout=600,
+            env=env,
         )
     except Exception:  # noqa: BLE001
         return None
@@ -339,7 +355,9 @@ def _ffmpeg_fetch(url, workdir):
 
 def _direct(url, workdir, cb):
     headers = {"User-Agent": _UA}
-    with requests.get(url, stream=True, timeout=60, headers=headers) as resp:
+    with requests.get(
+        url, stream=True, timeout=60, headers=headers, proxies=_proxies()
+    ) as resp:
         if resp.status_code == 429:
             raise DownloadError(_RATE_LIMIT_MSG)
         if resp.status_code != 200:

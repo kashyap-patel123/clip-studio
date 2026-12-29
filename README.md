@@ -52,6 +52,35 @@ docker build -t clip-studio .
 docker run -p 10000:10000 -e GROQ_API_KEY=gsk_... clip-studio
 ```
 
+## Geo-restricted videos (India-only uploads)
+
+If YouTube says *"uploader has not made this video available in your country"*,
+your host's region is wrong (e.g. Render = USA). Two solutions:
+
+1. **Upload the file** — your own connection is in the right country, so this
+   always works.
+2. **Host in India (free forever):** Oracle Cloud *Always Free* VM in **Mumbai**:
+   - Sign up at https://cloud.oracle.com (free tier; card only for verification)
+   - Create VM: shape **VM.Standard.E2.1.Micro**, image **Ubuntu 24.04**,
+     region **Mumbai (ap-mumbai-1)**
+   - In the VCN security list allow inbound **TCP 80** (and 22 for SSH)
+   - SSH in and run:
+     ```bash
+     curl -fsSL https://get.docker.com | sh
+     git clone https://github.com/kashyap-patel123/clip-studio.git && cd clip-studio
+     docker build -t clip-studio .
+     docker run -d --name clip -p 80:10000 -e GROQ_API_KEY=gsk_... \
+       --restart unless-stopped clip-studio
+     ```
+   - Open `http://<your-public-ip>` — Indian IP, geo-restricted links work.
+
+### Optional egress proxy
+
+Set the `PROXY_URL` environment variable to route **all** downloads
+(yt-dlp + requests + ffmpeg) through a proxy/VPN, e.g.
+`PROXY_URL=socks5://host:port` or `PROXY_URL=http://user:pass@host:port`.
+Add it next to `GROQ_API_KEY` in Render's Environment tab (or in `.env` locally).
+
 ## Usage
 
 1. Open http://127.0.0.1:5000

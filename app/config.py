@@ -48,6 +48,9 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_BASE_URL = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
 GROQ_CHAT_MODEL = os.environ.get("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile")
 GROQ_WHISPER_MODEL = os.environ.get("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
+# Optional egress proxy for downloads (geo-restricted videos / rate limits):
+# e.g. PROXY_URL=socks5://127.0.0.1:1080  or  http://user:pass@host:port
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 
 WHISPER_LANGUAGE_CODES = {"hi": "hi", "en": "en", "hinglish": None}
 
