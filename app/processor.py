@@ -237,3 +237,10 @@ def run_job(job_id, video_path, settings, url=None, cookies_path=None):
         jobs.update(job_id, status="done", result=result, progress=100, stage="Done")
     except Exception as exc:  # noqa: BLE001
         jobs.update(job_id, status="error", error=str(exc), stage="Failed")
+    finally:
+        # never keep the user's session cookies around after the job
+        if cookies_path:
+            try:
+                os.remove(cookies_path)
+            except OSError:
+                pass
