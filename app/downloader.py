@@ -1,7 +1,14 @@
-"""Download a video from a pasted link (yt-dlp platforms or direct file URL)."""
+"""Download a video from a pasted link (yt-dlp platforms or direct file URL).
+
+Cloud servers get rate-limited (HTTP 429) by YouTube/Facebook more often than
+home connections, so this retries across several yt-dlp player clients with
+backoff, and optionally uses the user's own browser cookies (cookies.txt) —
+which makes the request look like a normal browser session.
+"""
 import glob
 import os
 import re
+import time
 
 import requests
 
@@ -12,6 +19,22 @@ _MAX_DIRECT_BYTES = 600 * 1024 * 1024
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+# different player clients hit different rate-limit buckets; rotate through them
+_CLIENT_ATTEMPTS = [
+    None,                          # yt-dlp defaults
+    ["android"],                   # Android app API — usually unthrottled
+    ["ios", "web_embedded"],       # iOS / embedded web player
+    ["tv", "web"],                 # TV / desktop web player
+]
+
+_RATE_LIMIT_MSG = (
+    "The site is rate-limiting this server (HTTP 429). Fixes that work: "
+    "(1) upload the video file instead — always works, "
+    "(2) paste a direct .mp4 link, "
+    "(3) attach your browser cookies.txt below, "
+    "(4) wait 10–30 minutes and retry."
 )
 
 
@@ -26,7 +49,7 @@ def validate_url(url):
     return url
 
 
-def download(url, workdir, progress=None):
+def download(url, workdir, progress=None, cookies_path=None):
     """Fetch the video into workdir; returns the local file path.
 
     `progress(pct, stage)` is called with 0..15 (download share of the job).
@@ -40,14 +63,21 @@ def download(url, workdir, progress=None):
     cb(1, "Downloading video from link…")
 
     # 1) yt-dlp handles YouTube / Facebook / Instagram / TikTok / X / etc.
-    try:
-        path = _ytdlp(url, workdir, cb)
-        if path:
-            return path
-    except DownloadError:
-        raise
-    except Exception:  # noqa: BLE001 - fall back to a direct download
-        pass
+    last_err = None
+    for i, clients in enumerate(_CLIENT_ATTEMPTS):
+        try:
+            path = _ytdlp(url, workdir, cb, clients, cookies_path)
+            if path:
+                return path
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            msg = str(exc)
+            rate_limited = "429" in msg or "Too Many" in msg or "403" in msg
+            if i < len(_CLIENT_ATTEMPTS) - 1:
+                # back off longer when the site is throttling us
+                time.sleep(4 if rate_limited else 1.5)
+            elif rate_limited:
+                raise DownloadError(_RATE_LIMIT_MSG) from exc
 
     # 2) direct file URL (e.g. a raw .mp4 link)
     try:
@@ -58,12 +88,13 @@ def download(url, workdir, progress=None):
         raise
     except Exception as exc:  # noqa: BLE001
         if "429" in str(exc):
-            raise DownloadError(
-                "The site returned HTTP 429 (rate limit) — it is blocking or "
-                "throttling this server. Wait a few minutes and retry, paste a "
-                "direct .mp4 link, or upload the video file instead."
-            ) from exc
+            raise DownloadError(_RATE_LIMIT_MSG) from exc
 
+    if last_err:
+        raise DownloadError(
+            f"Could not download that link ({last_err}). "
+            "Upload the video file instead, or paste a direct .mp4 URL."
+        )
     raise DownloadError(
         "Could not download that link. Use a public video page "
         "(YouTube, Facebook, Instagram, TikTok…) or a direct .mp4 URL — "
@@ -71,11 +102,8 @@ def download(url, workdir, progress=None):
     )
 
 
-def _ytdlp(url, workdir, cb):
-    try:
-        import yt_dlp
-    except ImportError:
-        return None
+def _ytdlp(url, workdir, cb, clients=None, cookies_path=None):
+    import yt_dlp
 
     base = os.path.join(workdir, "source")
 
@@ -103,15 +131,21 @@ def _ytdlp(url, workdir, cb):
         "http_headers": {"User-Agent": _UA},
         "socket_timeout": 30,
         "retries": 3,
+        "fragment_retries": 3,
+        "skip_unavailable_fragments": True,
+        # gentle pacing so we look less like a bot
+        "sleep_interval": 1,
+        "max_sleep_interval": 3,
     }
+    if cookies_path and os.path.exists(cookies_path):
+        opts["cookiefile"] = cookies_path
+    if clients:
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
+
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
 
-    files = sorted(
-        glob.glob(base + ".*"),
-        key=os.path.getmtime,
-        reverse=True,
-    )
+    files = sorted(glob.glob(base + ".*"), key=os.path.getmtime, reverse=True)
     for f in files:
         if os.path.splitext(f)[1].lower() in _VIDEO_EXT and os.path.getsize(f) > 1024:
             return f
@@ -122,11 +156,7 @@ def _direct(url, workdir, cb):
     headers = {"User-Agent": _UA}
     with requests.get(url, stream=True, timeout=60, headers=headers) as resp:
         if resp.status_code == 429:
-            raise DownloadError(
-                "The site returned HTTP 429 (rate limit) — it is blocking or "
-                "throttling this server. Wait a few minutes and retry, paste a "
-                "direct .mp4 link, or upload the video file instead."
-            )
+            raise DownloadError(_RATE_LIMIT_MSG)
         if resp.status_code != 200:
             raise DownloadError(f"Link returned HTTP {resp.status_code}.")
         ctype = (resp.headers.get("Content-Type") or "").lower()

@@ -218,7 +218,7 @@ def process(job_id, video_path, settings):
     }
 
 
-def run_job(job_id, video_path, settings, url=None):
+def run_job(job_id, video_path, settings, url=None, cookies_path=None):
     try:
         jobs.update(job_id, status="running")
         if not video_path and url:
@@ -230,7 +230,9 @@ def run_job(job_id, video_path, settings, url=None):
             def dl_progress(pct, stage):
                 jobs.update(job_id, progress=int(pct), stage=stage)
 
-            video_path = downloader.download(url, workdir, progress=dl_progress)
+            video_path = downloader.download(
+                url, workdir, progress=dl_progress, cookies_path=cookies_path
+            )
         result = process(job_id, video_path, settings)
         jobs.update(job_id, status="done", result=result, progress=100, stage="Done")
     except Exception as exc:  # noqa: BLE001

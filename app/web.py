@@ -74,8 +74,27 @@ def api_process():
         job_dir = os.path.join(config.UPLOAD_DIR, job["id"])
         os.makedirs(job_dir, exist_ok=True)
 
-    jobs.start(job["id"], processor.run_job, video_path, settings, url if not has_file else None)
+    jobs.start(
+        job["id"],
+        processor.run_job,
+        video_path,
+        settings,
+        url if not has_file else None,
+        _save_cookies(request, job_dir),
+    )
     return jsonify(job_id=job["id"])
+
+
+def _save_cookies(request, job_dir):
+    """Optional Netscape cookies.txt from the user's browser (link downloads)."""
+    cookies = request.files.get("cookies")
+    if not cookies or not cookies.filename:
+        return None
+    if not cookies.filename.lower().endswith(".txt"):
+        return None
+    path = os.path.join(job_dir, "cookies.txt")
+    cookies.save(path)
+    return path
 
 
 @bp.route("/api/status/<job_id>")
