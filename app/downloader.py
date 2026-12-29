@@ -96,7 +96,7 @@ def download(url, workdir, progress=None, cookies_path=None):
             hit = "429" in msg or "Too Many" in msg or "403" in msg
             rate_limited = rate_limited or hit
             if i < len(_CLIENT_ATTEMPTS) - 1:
-                time.sleep(4 if hit else 1.5)  # back off when throttled
+                time.sleep(10 if hit else 2)  # back off hard when throttled
 
     # 2) YouTube via free public Invidious mirrors (different egress IPs)
     if _youtube_id(url):
@@ -196,17 +196,15 @@ def _ytdlp(url, workdir, cb, clients=None, cookies_path=None):
         "no_warnings": True,
         "noprogress": True,
         "progress_hooks": [hook],
-        "http_headers": {"User-Agent": _UA},
         "socket_timeout": 30,
         "retries": 3,
         "fragment_retries": 3,
         "skip_unavailable_fragments": True,
         "sleep_interval": 1,
         "max_sleep_interval": 3,
-        # hint an Indian egress for geo-restricted uploads (best-effort:
-        # works on some sites; the reliable fix is hosting closer to India)
-        "geo_bypass": True,
-        "geo_bypass_country": "IN",
+        # note: no geo_bypass/http_headers overrides — yt-dlp's own per-client
+        # headers and defaults are correct; faking X-Forwarded-For only risks
+        # tripping anti-abuse checks (geo limits are enforced on our real IP).
     }
     if cookies_path and os.path.exists(cookies_path):
         opts["cookiefile"] = cookies_path
@@ -250,7 +248,12 @@ def _invidious_instances():
 
 
 def _invidious(url, workdir, cb):
-    """Fetch YouTube streams through free public Invidious instances."""
+    """Fetch YouTube streams through free public Invidious instances.
+
+    Uses each instance's *proxied* `/latest_version?local=true` endpoint so the
+    bytes travel through the instance's own server (Google stream URLs are
+    signed for one IP — fetching them directly from our server always 403s).
+    """
     vid = _youtube_id(url)
     if not vid:
         return None
@@ -258,55 +261,45 @@ def _invidious(url, workdir, cb):
 
     for inst in _invidious_instances():
         try:
-            r = requests.get(
-                f"{inst}/api/v1/videos/{vid}",
-                headers={"User-Agent": _UA},
-                proxies=_proxies(),
-                timeout=20,
-            )
-            if r.status_code != 200:
-                continue
-            data = r.json()
-
-            # progressive (video+audio) mp4 streams: "formats" or "formatStreams"
-            streams = list(data.get("formats") or []) + list(
-                data.get("formatStreams") or []
-            )
-            cands = []
-            for fmt in streams:
-                src = fmt.get("url")
-                if not src:
-                    continue
-                raw_h = fmt.get("height")
-                if raw_h is None and isinstance(fmt.get("resolution"), str):
-                    raw_h = fmt["resolution"].replace("p", "").split(" ")[0]
-                try:
-                    height = int(raw_h)
-                except (TypeError, ValueError):
-                    height = 0
-                if height > 1080:
-                    continue
-                is_mp4 = fmt.get("container") == "mp4" or "mp4" in str(
-                    fmt.get("type") or ""
-                )
-                cands.append((0 if is_mp4 else 1, -height, src))
-
-            if cands:
-                cands.sort()
-                with requests.get(
-                    cands[0][2],
+            data = {}
+            try:
+                r = requests.get(
+                    f"{inst}/api/v1/videos/{vid}",
                     headers={"User-Agent": _UA},
                     proxies=_proxies(),
-                    timeout=60,
-                    stream=True,
-                ) as resp:
-                    if resp.status_code == 200:
-                        cb(5, "Downloading video via mirror…")
-                        path = _save_response(resp, workdir, cb, source_url=cands[0][2])
-                        if path:
-                            return path
+                    timeout=20,
+                )
+                if r.status_code == 200:
+                    data = r.json()
+            except Exception:  # noqa: BLE001 - metadata optional
+                pass
 
-            # last resort on this instance: HLS playlist (has audio too)
+            available = None
+            if data:
+                available = set()
+                for fmt in list(data.get("formats") or []) + list(
+                    data.get("formatStreams") or []
+                ):
+                    if fmt.get("itag"):
+                        try:
+                            available.add(int(fmt["itag"]))
+                        except (TypeError, ValueError):
+                            pass
+
+            # best quality first: 1080p video+audio pair, then progressive
+            plans = [(137, 140), (22, None), (18, None)]
+            if available:
+                plans = [
+                    (v, a)
+                    for v, a in plans
+                    if v in available and (a is None or a in available)
+                ]
+            for vitag, aitag in plans:
+                path = _inv_fetch(inst, vid, vitag, aitag, workdir, cb)
+                if path:
+                    return path
+
+            # HLS playlist (from metadata) — served through the instance too
             hls = data.get("hlsUrl")
             if hls:
                 if hls.startswith("/"):
@@ -317,6 +310,101 @@ def _invidious(url, workdir, cb):
                     return path
         except Exception:  # noqa: BLE001 - dead instance, try the next one
             continue
+    return None
+
+
+def _inv_grab(inst, vid, itag, workdir, tag):
+    """Download one itag through the instance's proxied endpoint."""
+    url = (
+        f"{inst}/latest_version?id={vid}&itag={itag}&local=true"
+    )
+    try:
+        with requests.get(
+            url,
+            headers={"User-Agent": _UA},
+            proxies=_proxies(),
+            timeout=90,
+            stream=True,
+        ) as resp:
+            if resp.status_code != 200:
+                return None
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in ctype or "json" in ctype:
+                return None  # error page, not media
+            return _save_response(
+                resp, workdir, lambda p, s: None,
+                source_url=f"{inst}/dl.mp4?itag={itag}&t={tag}",
+            )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _inv_merge(vpath, apath, workdir):
+    """Combine separate video+audio streams (stream copy, no re-encode)."""
+    import subprocess
+
+    out = os.path.join(workdir, "source.mp4")
+    attempts = [
+        ["-c", "copy"],
+        ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k"],
+    ]
+    for extra in attempts:
+        try:
+            proc = subprocess.run(
+                [
+                    config.ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", vpath, "-i", apath, *extra, out,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=300,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if proc.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 4096:
+            for f in (vpath, apath):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            return out
+    return None
+
+
+def _inv_fetch(inst, vid, itag, aitag, workdir, cb):
+    """Fetch one plan (progressive file, or video+audio pair to merge)."""
+    cb(5, f"Downloading video via mirror (itag {itag})…")
+    vpath = _inv_grab(inst, vid, itag, workdir, f"v{itag}")
+    if not vpath:
+        return None
+    if not aitag:
+        # progressive itag already contains audio; adopt it as source.mp4
+        final = os.path.join(workdir, "source.mp4")
+        try:
+            if os.path.exists(final):
+                os.remove(final)
+            os.replace(vpath, final)
+            return final
+        except OSError:
+            return vpath
+    apath = _inv_grab(inst, vid, aitag, workdir, f"a{aitag}")
+    if not apath:
+        try:
+            os.remove(vpath)
+        except OSError:
+            pass
+        return None
+    cb(7, "Combining video + audio…")
+    merged = _inv_merge(vpath, apath, workdir)
+    if merged:
+        return merged
+    for f in (vpath, apath):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
     return None
 
 
