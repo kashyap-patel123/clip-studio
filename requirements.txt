@@ -1,0 +1,10 @@
+flask>=3.0
+moviepy>=2.1
+opencv-python-headless>=4.9,<5
+requests>=2.31
+numpy>=1.26
+pillow>=10.2
+imageio-ffmpeg>=0.5
+uharfbuzz>=0.39
+freetype-py>=2.4
+yt-dlp>=2024.4.9

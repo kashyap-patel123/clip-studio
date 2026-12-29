@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Facebook Clip Studio — 1:1 Hindi Overlay Videos</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="top">
+  <h1>Clip Studio</h1>
+  <p>Square 1080×1080 export · static Hindi header &amp; footer · English subtitles</p>
+  {% if not groq_configured %}
+  <div class="warn">GROQ_API_KEY is not set — Hindi text will use built-in fallback and subtitles are disabled.</div>
+  {% endif %}
+</header>
+
+<main>
+  <form id="job-form" class="panel">
+    <div class="row">
+      <label class="file-drop" id="drop">
+        <input type="file" name="video" id="video" accept="video/*">
+        <span id="file-label">Click to choose a video (MP4 / MOV / MKV / WEBM)</span>
+      </label>
+      <label class="url-row">
+        <span>…or paste a video link</span>
+        <input type="url" name="video_url" id="video_url"
+               placeholder="https://… (YouTube, Facebook, Instagram, TikTok, direct MP4)">
+      </label>
+    </div>
+
+    <fieldset>
+      <legend>Video</legend>
+      <div class="grid">
+        <label>Aspect Ratio
+          <select name="aspect_ratio">
+            <option value="1:1" selected>4:4 Square (1:1)</option>
+          </select>
+        </label>
+        <label>Resolution
+          <select><option selected>1080 × 1080</option></select>
+        </label>
+        <label>Format
+          <select><option selected>MP4 (H.264 + AAC)</option></select>
+        </label>
+        <label>Mute intervals <small>(seconds, e.g. 5-8, 20-25)</small>
+          <input type="text" name="mute_intervals" id="mute_intervals" placeholder="5-8, 20-25" value="">
+        </label>
+      </div>
+      <div class="checks" style="margin-top:10px">
+        <label class="check"><input type="checkbox" name="mirror" {% if settings.mirror %}checked{% endif %}> Mirror video (horizontal flip — text &amp; subtitles stay readable)</label>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Languages</legend>
+      <div class="grid">
+        <label>Video Header
+          <select name="header_language">
+            {% for code, name in languages.items() %}
+            <option value="{{ code }}" {% if code == settings.header_language %}selected{% endif %}>{{ name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Video Footer
+          <select name="footer_language">
+            {% for code, name in languages.items() %}
+            <option value="{{ code }}" {% if code == settings.footer_language %}selected{% endif %}>{{ name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Subtitles
+          <select name="subtitle_language">
+            {% for code, name in languages.items() %}
+            <option value="{{ code }}" {% if code == settings.subtitle_language %}selected{% endif %}>{{ name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Caption
+          <select name="caption_language">
+            {% for code, name in languages.items() %}
+            <option value="{{ code }}" {% if code == settings.caption_language %}selected{% endif %}>{{ name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Overlays</legend>
+      <div class="checks">
+        <label class="check"><input type="checkbox" name="auto_generate_overlays" {% if settings.auto_generate_overlays %}checked{% endif %}> Auto-generate Hindi header &amp; footer (Groq AI)</label>
+        <label class="check"><input type="checkbox" name="header_enabled" {% if settings.header_enabled %}checked{% endif %}> Show static header</label>
+        <label class="check"><input type="checkbox" name="footer_enabled" {% if settings.footer_enabled %}checked{% endif %}> Show static footer</label>
+        <label class="check"><input type="checkbox" name="subtitles_enabled" {% if settings.subtitles_enabled %}checked{% endif %}> Burn English subtitles</label>
+      </div>
+    </fieldset>
+
+    <button type="submit" id="go">Generate video</button>
+  </form>
+
+  <section class="panel status" id="status-panel" hidden>
+    <div class="bar"><div id="bar-fill"></div></div>
+    <p id="stage">Starting…</p>
+    <p id="warning" class="warn" hidden></p>
+    <p id="error" class="error" hidden></p>
+
+    <div id="result" hidden>
+      <video id="player" controls></video>
+      <div class="meta">
+        <div><span class="tag">Header</span> <span id="r-header"></span></div>
+        <div><span class="tag">Footer</span> <span id="r-footer"></span></div>
+        <div><span class="tag">Caption</span> <span id="r-caption"></span></div>
+        <div><span class="tag">Hashtags</span> <span id="r-tags"></span></div>
+        <div><span class="tag">Subtitles</span> <span id="r-subs"></span></div>
+      </div>
+      <a class="btn" id="dl" href="#">Download MP4 (1080 × 1080)</a>
+    </div>
+  </section>
+</main>
+
+<script>
+const form = document.getElementById('job-form');
+const videoInput = document.getElementById('video');
+const fileLabel = document.getElementById('file-label');
+videoInput.addEventListener('change', () => {
+  fileLabel.textContent = videoInput.files[0] ? videoInput.files[0].name : 'Click to choose a video';
+});
+
+let poller = null;
+
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const panel = document.getElementById('status-panel');
+  panel.hidden = false;
+  document.getElementById('result').hidden = true;
+  document.getElementById('error').hidden = true;
+  document.getElementById('warning').hidden = true;
+
+  const hasFile = videoInput.files.length > 0;
+  const hasUrl = document.getElementById('video_url').value.trim().length > 0;
+  if (!hasFile && !hasUrl) {
+    showError('Choose a video file or paste a video link.');
+    return;
+  }
+
+  setProgress(2, hasFile ? 'Uploading…' : 'Fetching link…');
+  document.getElementById('go').disabled = true;
+
+  try {
+    const res = await fetch('/api/process', { method: 'POST', body: new FormData(form) });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Upload failed');
+    poll(data.job_id);
+  } catch (err) {
+    showError(err.message);
+    document.getElementById('go').disabled = false;
+  }
+});
+
+function setProgress(pct, stage) {
+  document.getElementById('bar-fill').style.width = pct + '%';
+  document.getElementById('stage').textContent = stage || '';
+}
+
+function showError(msg) {
+  const el = document.getElementById('error');
+  el.textContent = msg; el.hidden = false;
+}
+
+function poll(id) {
+  clearInterval(poller);
+  poller = setInterval(async () => {
+    try {
+      const res = await fetch('/api/status/' + id);
+      const s = await res.json();
+      if (s.warning) { const w = document.getElementById('warning'); w.textContent = s.warning; w.hidden = false; }
+      if (s.status === 'error') { showError(s.error); clearInterval(poller); document.getElementById('go').disabled = false; return; }
+      setProgress(s.progress, s.stage);
+      if (s.status === 'done') {
+        clearInterval(poller);
+        showResult(id, s.result);
+        document.getElementById('go').disabled = false;
+      }
+    } catch (err) { /* keep polling */ }
+  }, 1000);
+}
+
+function showResult(id, r) {
+  document.getElementById('result').hidden = false;
+  document.getElementById('player').src = '/api/status/' + id + '/stream';
+  document.getElementById('r-header').textContent = r.header;
+  document.getElementById('r-footer').textContent = r.footer;
+  document.getElementById('r-caption').textContent = r.caption;
+  document.getElementById('r-tags').textContent =
+    r.hashtags_hindi.join(' ') + '  ' + r.hashtags_english.join(' ');
+  document.getElementById('r-subs').textContent =
+    r.subtitles ? (r.subtitles + ' cues (English)') : 'none';
+  document.getElementById('dl').href = '/download/' + id;
+}
+</script>
+</body>
+</html>

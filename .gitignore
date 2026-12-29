@@ -1,0 +1,14 @@
+# secrets — never commit your Groq key
+.env
+
+# runtime data
+uploads/
+output/
+__pycache__/
+*.py[cod]
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
