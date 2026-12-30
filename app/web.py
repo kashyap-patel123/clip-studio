@@ -23,6 +23,12 @@ def _settings_from_form(form):
     s["subtitles_enabled"] = form.get("subtitles_enabled") == "on"
     s["auto_generate_overlays"] = form.get("auto_generate_overlays") == "on"
     s["mirror"] = form.get("mirror") == "on"
+    s["clip_pick"] = form.get("clip_pick") == "on"
+    s["smart_crop"] = form.get("smart_crop") == "on"
+    try:
+        s["clip_length"] = max(15, min(600, int(form.get("clip_length") or 60)))
+    except (TypeError, ValueError):
+        s["clip_length"] = 60
     for key in ("header_language", "footer_language", "subtitle_language", "caption_language"):
         val = form.get(key)
         if val in config.SUPPORTED_LANGUAGES:

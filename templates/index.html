@@ -11,7 +11,7 @@
   <h1>Clip Studio</h1>
   <p>Square 1080×1080 export · static Hindi header &amp; footer · English subtitles</p>
   {% if not groq_configured %}
-  <div class="warn">GROQ_API_KEY is not set — Hindi text will use built-in fallback and subtitles are disabled.</div>
+  <div class="warn">GROQ_API_KEY is not set — text uses smart built-in templates and subtitles are disabled.</div>
   {% endif %}
 </header>
 
@@ -50,9 +50,15 @@
         <label>Mute intervals <small>(seconds, e.g. 5-8, 20-25)</small>
           <input type="text" name="mute_intervals" id="mute_intervals" placeholder="5-8, 20-25" value="">
         </label>
+        <label>Best clip length <small>(seconds, 15-600)</small>
+          <input type="number" name="clip_length" min="15" max="600" step="5"
+                 value="{{ settings.clip_length }}">
+        </label>
       </div>
       <div class="checks" style="margin-top:10px">
         <label class="check"><input type="checkbox" name="mirror" {% if settings.mirror %}checked{% endif %}> Mirror video (horizontal flip — text &amp; subtitles stay readable)</label>
+        <label class="check"><input type="checkbox" name="clip_pick" {% if settings.clip_pick %}checked{% endif %}> Auto-pick the most engaging clip (best moment first)</label>
+        <label class="check"><input type="checkbox" name="smart_crop" {% if settings.smart_crop %}checked{% endif %}> Smart crop moments (follows the speaker scene by scene)</label>
       </div>
     </fieldset>
 
@@ -93,7 +99,7 @@
     <fieldset>
       <legend>Overlays</legend>
       <div class="checks">
-        <label class="check"><input type="checkbox" name="auto_generate_overlays" {% if settings.auto_generate_overlays %}checked{% endif %}> Auto-generate Hindi header &amp; footer (Groq AI)</label>
+        <label class="check"><input type="checkbox" name="auto_generate_overlays" {% if settings.auto_generate_overlays %}checked{% endif %}> Auto-generate header &amp; footer (AI when configured, smart templates otherwise)</label>
         <label class="check"><input type="checkbox" name="header_enabled" {% if settings.header_enabled %}checked{% endif %}> Show static header</label>
         <label class="check"><input type="checkbox" name="footer_enabled" {% if settings.footer_enabled %}checked{% endif %}> Show static footer</label>
         <label class="check"><input type="checkbox" name="subtitles_enabled" {% if settings.subtitles_enabled %}checked{% endif %}> Burn English subtitles</label>

@@ -9,6 +9,7 @@ normal browser session.
 import glob
 import os
 import re
+import sys
 import time
 
 import requests
@@ -58,6 +59,11 @@ class DownloadError(RuntimeError):
     pass
 
 
+def _log(msg):
+    """Surface fetch-pipeline diagnostics in the server log (Render shows these)."""
+    print(f"[fetch] {msg}", file=sys.stderr, flush=True)
+
+
 def validate_url(url):
     url = (url or "").strip()
     if not re.match(r"^https?://", url, re.I):
@@ -72,12 +78,13 @@ def _proxies():
     return None
 
 
-def download(url, workdir, progress=None, cookies_path=None):
+def download(url, workdir, progress=None, cookies_path=None, meta=None):
     """Fetch the video into workdir; returns the local file path.
 
     Bounded by a hard time budget so a failing link can never hang the UI:
     mirrors → yt-dlp → direct file → free-proxy fallback, in an order that
     favours the fastest route for the given situation.
+    When *meta* is a dict, it receives {"title": <source title>} on success.
     """
     url = validate_url(url)
     deadline = time.time() + _FETCH_BUDGET_S
@@ -103,26 +110,40 @@ def download(url, workdir, progress=None, cookies_path=None):
     )
     vidssave_stage = lambda: _vidssave(url, workdir, cb, deadline, state)
 
-    # Without cookies our IP is usually already rate-limited → try mirrors
-    # (third-party egress) first. With cookies yt-dlp normally succeeds fast.
+    # order matters: our IP is rate-limited, so without cookies we try the
+    # mirrors (their egress) first; with cookies yt-dlp usually succeeds fast
+    order = [("vidssave", vidssave_stage)]
+    if savenow_stage:
+        order.append(("savenow", savenow_stage))
     if is_yt and not use_cookies:
-        order = [inv_stage, yt_stage]
+        order += [("mirrors", inv_stage), ("yt-dlp", yt_stage)]
     elif is_yt:
-        order = [yt_stage, inv_stage]  # mirrors can still dodge a geo block
+        order += [("yt-dlp", yt_stage), ("mirrors", inv_stage)]
     else:
-        order = [yt_stage]
-    head_stages = [s for s in (vidssave_stage, savenow_stage) if s]
-    order = head_stages + order
-    order += [direct_stage, proxy_stage]
+        order.append(("yt-dlp", yt_stage))
+    if direct_stage:
+        order.append(("direct", direct_stage))
+    order.append(("proxy", proxy_stage))
+    _log("routes: " + ", ".join(n for n, _ in order))
 
-    for stage in order:
+    for name, stage in order:
         if stage is None:
             continue
         if time.time() > deadline - 5:
+            _log(f"{name}: skipped — time budget exhausted")
             break
+        hint_before = state.get("hint")
         path = stage()
         if path:
+            _log(f"{name}: OK")
+            if meta is not None and state.get("title"):
+                meta["title"] = state["title"]
             return path
+        hint_now = state.get("hint")
+        if hint_now and hint_now != hint_before:
+            _log(f"{name}: no result | {hint_now}")
+        else:
+            _log(f"{name}: no result")
 
     hint = f" [{state['hint']}]" if state.get("hint") else ""
     if state["rate"] or (state["err"] and "429" in str(state["err"])):
@@ -143,7 +164,7 @@ def _stage_inv(url, workdir, cb, deadline, state):
     try:
         # mirrors get their own sub-budget so they can't eat the whole fetch
         mirror_deadline = min(deadline, time.time() + 30)
-        path = _invidious(url, workdir, cb, deadline=mirror_deadline)
+        path = _invidious(url, workdir, cb, deadline=mirror_deadline, state=state)
         if path:
             return path
     except Exception as exc:  # noqa: BLE001 - instances come and go
@@ -161,7 +182,7 @@ def _stage_ytdlp(url, workdir, cb, cookies_path, deadline, state):
         if time.time() > deadline - reserve:
             break
         try:
-            path = _ytdlp(url, workdir, cb, clients, cookies_path)
+            path = _ytdlp(url, workdir, cb, clients, cookies_path, state=state)
             if path:
                 return path
         except Exception as exc:  # noqa: BLE001
@@ -210,7 +231,7 @@ def _stage_proxy(url, workdir, cb, deadline, state, cookies_path):
         if not _proxy_reaches_youtube(proxy):
             continue
         try:
-            path = _ytdlp(url, workdir, cb, None, None, proxy=proxy)
+            path = _ytdlp(url, workdir, cb, None, None, proxy=proxy, state=state)
             if path:
                 return path
         except Exception as exc:  # noqa: BLE001
@@ -333,6 +354,8 @@ def _savenow(url, workdir, cb, deadline, state):
         except Exception:  # noqa: BLE001
             time.sleep(1.5)
             continue
+        if pj.get("title") and not state.get("title"):
+            state["title"] = str(pj["title"])
         prog = int(pj.get("progress") or 0)
         cb(min(2 + int(prog / 1000 * 12), 14), f"Downloading… {prog // 10}%")
         if prog >= 1000:
@@ -439,6 +462,8 @@ def _vidssave(url, workdir, cb, deadline, state):
             state["hint"] = f"VidsSave route: {j.get('msg') or 'parse failed'}"
             return None
         data = _vs_data(j)
+        if isinstance(data, dict) and data.get("title"):
+            state["title"] = str(data["title"])
         resources = list((data or {}).get("resources") or [])
     except Exception as exc:  # noqa: BLE001
         if state["err"] is None:
@@ -606,7 +631,7 @@ def _youtube_id(url):
     return m.group(1) if m else None
 
 
-def _ytdlp(url, workdir, cb, clients=None, cookies_path=None, proxy=None):
+def _ytdlp(url, workdir, cb, clients=None, cookies_path=None, proxy=None, state=None):
     import yt_dlp
 
     base = os.path.join(workdir, "source")
@@ -656,7 +681,9 @@ def _ytdlp(url, workdir, cb, clients=None, cookies_path=None, proxy=None):
     opts["extractor_args"] = {"youtube": extractor_args}
 
     with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+        info = ydl.extract_info(url, download=True)
+    if state is not None and isinstance(info, dict) and info.get("title"):
+        state["title"] = str(info["title"])
 
     return _pick_downloaded(base)
 
@@ -689,7 +716,7 @@ def _invidious_instances():
     return hosts[:14]
 
 
-def _invidious(url, workdir, cb, deadline=None):
+def _invidious(url, workdir, cb, deadline=None, state=None):
     """Fetch YouTube streams through free public Invidious instances.
 
     Uses each instance's *proxied* `/latest_version?local=true` endpoint so the
@@ -716,6 +743,8 @@ def _invidious(url, workdir, cb, deadline=None):
                 )
                 if r.status_code == 200:
                     data = r.json()
+                    if state is not None and data.get("title") and not state.get("title"):
+                        state["title"] = str(data["title"])
             except Exception:  # noqa: BLE001 - metadata optional
                 pass
 

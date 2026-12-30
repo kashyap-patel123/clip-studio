@@ -65,18 +65,63 @@ def _extract_audio(video_path, out_path):
     return out_path
 
 
-def process(job_id, video_path, settings):
-    """Run the full pipeline for a job. Mutates job status via jobs.update."""
+def process(job_id, video_path, settings, title=""):
+    """Run the full pipeline for a job. Mutates job status via jobs.update.
+
+    *title* is the source video's title (from the downloader) — used for the
+    smart template copy when no AI key is configured.
+    """
     workdir = os.path.dirname(video_path)
     out_path = os.path.join(workdir, "output.mp4")
 
     def progress(pct, stage):
         jobs.update(job_id, progress=int(pct), stage=stage)
 
+    mute_raw = settings.get("mute_raw", "")
+
+    # ------------------------------------------------- 0. best clip pick
+    clip_len = int(settings.get("clip_length") or 60)
+    if settings.get("clip_pick"):
+        progress(3, "Finding the most engaging clip segment…")
+        from . import clip as clipmod
+
+        picked, start, how = clipmod.pick_best_clip(
+            video_path, clip_len, workdir, progress=None
+        )
+        if picked:
+            video_path = picked
+            # shift user mute intervals into the clip's timeline
+            shifted = []
+            for a, b in _parse_intervals(mute_raw):
+                na, nb = a - start, b - start
+                if nb > 0 and na < clip_len:
+                    na, nb = max(0.0, na), min(float(clip_len), nb)
+                    if nb > na:
+                        shifted.append((na, nb))
+            mute_raw = ", ".join(f"{a:g}-{b:g}" for a, b in shifted)
+            progress(8, "Best clip selected — locating the speaker…")
+        else:
+            progress(4, "Analysing video & locating the speaker…")
+    else:
+        progress(3, "Analysing video & locating the speaker…")
+
     # ---------------------------------------------------------- 1. geometry
-    progress(3, "Analysing video & locating the speaker…")
-    crop = face.square_crop(video_path, settings["output_width"], settings["output_height"])
-    info = crop["info"]
+    smart = None
+    crop = None
+    if settings.get("smart_crop"):
+        try:
+            smart = face.smart_crops(
+                video_path, settings["output_width"], settings["output_height"]
+            )
+            if len({(s["x"], s["y"]) for s in smart["segments"]}) == 1:
+                smart = None  # one static position — plain crop is faster
+        except Exception:  # noqa: BLE001
+            smart = None
+    if smart is None:
+        crop = face.square_crop(
+            video_path, settings["output_width"], settings["output_height"]
+        )
+    info = (smart or crop)["info"]
     duration = info["duration"]
 
     # ---------------------------------------------------------- 2. audio
@@ -105,9 +150,15 @@ def process(job_id, video_path, settings):
             cues, transcript = [], ""
 
     # ---------------------------------------------------------- 3. copy
-    progress(35, "Generating Hindi header, footer & caption with Groq AI…")
+    progress(35, "Generating header, footer & caption…")
+    if not title:
+        job = jobs.get(job_id) or {}
+        fn = str(job.get("filename") or "")
+        if fn and not fn.lower().startswith(("http://", "https://")):
+            title = os.path.splitext(os.path.basename(fn))[0]
     texts = textgen.generate_texts(
         transcript,
+        clip_title=title,
         languages={
             "header": settings["header_language"],
             "footer": settings["footer_language"],
@@ -157,15 +208,30 @@ def process(job_id, video_path, settings):
         cmd += ["-i", p]
 
     f = []
-    last = "0:v"
-    f.append(
-        f"[{last}]crop={crop['crop_w']}:{crop['crop_h']}:{crop['x']}:{crop['y']},"
-        f"scale={settings['output_width']}:{settings['output_height']}:flags=lanczos"
-    )
-    if settings.get("mirror"):
-        # flip only the picture; header/footer/subtitles are overlaid afterwards
-        f[-1] += ",hflip"
-    f[-1] += "[v0]"
+    if smart:
+        # trim + per-scene crop each segment, then join back into one stream
+        segs = smart["segments"]
+        for i, sg in enumerate(segs):
+            f.append(
+                f"[0:v]trim=start={sg['start']:.3f}:end={sg['end']:.3f},"
+                f"setpts=PTS-STARTPTS,"
+                f"crop={smart['crop_w']}:{smart['crop_h']}:{sg['x']}:{sg['y']}[vs{i}]"
+            )
+        joined = "".join(f"[vs{i}]" for i in range(len(segs)))
+        f.append(f"{joined}concat=n={len(segs)}:v=1:a=0[vc]")
+        tail = f"[vc]scale={settings['output_width']}:{settings['output_height']}:flags=lanczos"
+        if settings.get("mirror"):
+            tail += ",hflip"
+        f.append(tail + "[v0]")
+    else:
+        tail = (
+            f"[0:v]crop={crop['crop_w']}:{crop['crop_h']}:{crop['x']}:{crop['y']},"
+            f"scale={settings['output_width']}:{settings['output_height']}:flags=lanczos"
+        )
+        if settings.get("mirror"):
+            # flip only the picture; header/footer/subtitles are overlaid afterwards
+            tail += ",hflip"
+        f.append(tail + "[v0]")
     last = "v0"
     if header_png:
         f.append(f"[{last}][1:v]overlay=0:0[vh]")
@@ -183,7 +249,7 @@ def process(job_id, video_path, settings):
 
     if info["has_audio"]:
         audio_filters = []
-        for a, b in _parse_intervals(settings.get("mute_raw", "")):
+        for a, b in _parse_intervals(mute_raw):
             audio_filters.append(
                 f"volume=enable='between(t,{a},{b})':volume=0"
             )
@@ -221,6 +287,7 @@ def process(job_id, video_path, settings):
 def run_job(job_id, video_path, settings, url=None, cookies_path=None):
     try:
         jobs.update(job_id, status="running")
+        meta = {}
         if not video_path and url:
             from . import downloader
 
@@ -231,9 +298,10 @@ def run_job(job_id, video_path, settings, url=None, cookies_path=None):
                 jobs.update(job_id, progress=int(pct), stage=stage)
 
             video_path = downloader.download(
-                url, workdir, progress=dl_progress, cookies_path=cookies_path
+                url, workdir, progress=dl_progress,
+                cookies_path=cookies_path, meta=meta,
             )
-        result = process(job_id, video_path, settings)
+        result = process(job_id, video_path, settings, title=meta.get("title", ""))
         jobs.update(job_id, status="done", result=result, progress=100, stage="Done")
     except Exception as exc:  # noqa: BLE001
         jobs.update(job_id, status="error", error=str(exc), stage="Failed")

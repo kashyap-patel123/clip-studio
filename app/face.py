@@ -121,3 +121,96 @@ def square_crop(video_path, out_w=1080, out_h=1080):
         "out_h": out_h,
         "info": info,
     }
+
+
+def smart_crops(video_path, out_w=1080, out_h=1080, segment=4.0):
+    """Per-segment speaker-centred crop positions ("crop moments").
+
+    Splits the video into `segment`-second chunks, locates the face in each,
+    and returns a matching list of trim/crop windows so the encode can follow
+    the speaker scene by scene instead of using one static crop.
+
+    Returns dict(crop_w, crop_h, segments=[{start,end,x,y}], info, ...).
+    Falls back to (0.5, 0.5) centres where no face is found.
+    """
+    info = probe_video(video_path)
+    w, h = info["width"], info["height"]
+    side = min(w, h)
+    dur = float(info["duration"] or 0.0)
+    if dur <= 0:
+        raise RuntimeError(f"Cannot probe video: {video_path}")
+
+    n = max(1, min(int(dur / max(segment, 1.0)) or 1, 40))
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video: {video_path}")
+
+    segs = []
+    try:
+        for i in range(n):
+            t0 = dur * i / n
+            t1 = dur * (i + 1) / n
+            centres = []
+            for frac in (0.25, 0.75):
+                t = t0 + (t1 - t0) * frac
+                cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+                ok, frame = cap.read()
+                if not ok:
+                    continue
+                fh, fw = frame.shape[:2]
+                scale = 480.0 / max(fw, 1)
+                if scale < 1.0:
+                    small = cv2.resize(frame, (int(fw * scale), int(fh * scale)))
+                else:
+                    small = frame
+                gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
+                faces = _CASCADE.detectMultiScale(
+                    gray, scaleFactor=1.15, minNeighbors=5, minSize=(36, 36)
+                )
+                if len(faces):
+                    x, y, fw_, fh_ = max(faces, key=lambda f: f[2] * f[3])
+                    centres.append(
+                        (
+                            (x + fw_ / 2.0) / small.shape[1],
+                            (y + fh_ / 2.0) / small.shape[0],
+                        )
+                    )
+            if centres:
+                cx = float(np.mean([c[0] for c in centres]))
+                cy = float(np.mean([c[1] for c in centres]))
+            elif segs:
+                cx, cy = segs[-1]["cx_n"], segs[-1]["cy_n"]
+            else:
+                cx, cy = 0.5, 0.5
+
+            if w >= h:
+                x = int(round(cx * w - side / 2.0))
+                x = max(0, min(x, w - side))
+                y = 0
+            else:
+                y = int(round(cy * h - side / 2.0))
+                y = max(0, min(y, h - side))
+                x = 0
+            segs.append(
+                {
+                    "start": round(t0, 3),
+                    "end": round(t1, 3),
+                    "x": x,
+                    "y": y,
+                    "cx_n": cx,
+                    "cy_n": cy,
+                }
+            )
+    finally:
+        cap.release()
+
+    return {
+        "width": w,
+        "height": h,
+        "crop_w": side,
+        "crop_h": side,
+        "segments": segs,
+        "out_w": out_w,
+        "out_h": out_h,
+        "info": info,
+    }

@@ -23,6 +23,9 @@ DEFAULT_SETTINGS = {
     "footer_enabled": True,
     "subtitles_enabled": True,
     "mute_intervals": [],           # list of (start_sec, end_sec)
+    "clip_pick": True,              # auto-select the most engaging segment
+    "clip_length": 60,              # seconds of the best clip to keep
+    "smart_crop": True,             # per-scene speaker-centred crop moments
     "video_codec": "libx264",
     "crf": 18,
     "container": "mp4",
