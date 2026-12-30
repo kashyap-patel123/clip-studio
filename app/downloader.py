@@ -90,12 +90,14 @@ def _cobalt_instances():
                 proxies=_proxies(),
                 verify=False,  # their cert chain fails strict validation here
             )
-            text = r.text or ""
-            if "window.location.replace" in text:
-                # JS challenge: follow the signed redirect it hands out
+            # up to two JS-challenge hops (signed window.location.replace)
+            for _hop in range(2):
+                text = r.text or ""
+                if "window.location.replace" not in text:
+                    break
                 m = re.search(r"window\.location\.replace\('([^']+)'\)", text)
                 if not m:
-                    continue
+                    break
                 nxt = m.group(1)
                 if nxt.startswith("/"):
                     nxt = "https://instances.cobalt.best" + nxt
@@ -112,7 +114,14 @@ def _cobalt_instances():
                     verify=False,
                 )
             data = r.json()
-            items = data if isinstance(data, list) else list(data.values())
+            if isinstance(data, dict) and isinstance(data.get("instances"), list):
+                items = data["instances"]
+            elif isinstance(data, list):
+                items = data
+            elif isinstance(data, dict):
+                items = list(data.values())
+            else:
+                items = []
             cands = []
             for it in items:
                 if not isinstance(it, dict):
@@ -136,9 +145,11 @@ def _cobalt_instances():
             apis = [
                 ("https://" + a.split("://", 1)[-1]) for _, a in cands[:8]
             ]
+            _log(f"cobalt tracker {u}: {len(items)} items -> {len(apis)} usable")
             if apis:
                 break
-        except Exception:  # noqa: BLE001 - tracker is best-effort
+        except Exception as exc:  # noqa: BLE001 - tracker is best-effort
+            _log(f"cobalt tracker {u}: {type(exc).__name__}")
             continue
     if not apis:
         apis = list(_COBALT_APIS)
@@ -787,8 +798,9 @@ def _gendownload(url, workdir, cb, deadline, state):
     cb(3, "Resolving video link…")
     j = None
     last_err = None
-    for attempt, to in ((1, 25), (2, 35)):
-        if time.time() > deadline - 25:
+    gd_end = min(deadline - 25, time.time() + 50)  # wall cap: don't starve later routes
+    for attempt, to in ((1, 20), (2, 25)):
+        if time.time() > gd_end:
             break
         try:
             r = requests.post(
@@ -806,6 +818,9 @@ def _gendownload(url, workdir, cb, deadline, state):
         except Exception as exc:  # noqa: BLE001
             last_err = f"extract {type(exc).__name__}"
             j = None
+            # timeouts hang consistently (e.g. geo checks) — don't retry those
+            if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+                break
             continue
         if isinstance(j, dict) and j.get("formats"):
             break
