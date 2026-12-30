@@ -88,9 +88,29 @@ def _cobalt_instances():
                 },
                 timeout=12,
                 proxies=_proxies(),
+                verify=False,  # their cert chain fails strict validation here
             )
-            if r.status_code != 200:
-                continue
+            text = r.text or ""
+            if "window.location.replace" in text:
+                # JS challenge: follow the signed redirect it hands out
+                m = re.search(r"window\.location\.replace\('([^']+)'\)", text)
+                if not m:
+                    continue
+                nxt = m.group(1)
+                if nxt.startswith("/"):
+                    nxt = "https://instances.cobalt.best" + nxt
+                r = requests.get(
+                    nxt,
+                    headers={
+                        "User-Agent": (
+                            "clip-studio/1.0 "
+                            "(+https://github.com/kashyap-patel123/clip-studio)"
+                        )
+                    },
+                    timeout=12,
+                    proxies=_proxies(),
+                    verify=False,
+                )
             data = r.json()
             items = data if isinstance(data, list) else list(data.values())
             cands = []
@@ -134,7 +154,7 @@ _RATE_LIMIT_MSG = (
     "For a detailed server-side report open /api/diag."
 )
 
-_FETCH_BUDGET_S = 100  # hard cap for the whole link-fetch stage
+_FETCH_BUDGET_S = 120  # hard cap for the whole link-fetch stage
 
 
 class DownloadError(RuntimeError):
@@ -192,11 +212,17 @@ def download(url, workdir, progress=None, cookies_path=None, meta=None):
     )
     vidssave_stage = lambda: _vidssave(url, workdir, cb, deadline, state)
     cobalt_stage = lambda: _cobalt(url, workdir, cb, deadline, state)
+    gendownload_stage = lambda: _gendownload(url, workdir, cb, deadline, state)
 
     # order matters: our IP is rate-limited, so without cookies we try the
     # tunnels (their egress) first; with cookies yt-dlp usually succeeds fast.
-    # free tunnels before the paid savenow route.
-    order = [("vidssave", vidssave_stage), ("cobalt", cobalt_stage)]
+    # gendownload first — proven working from this server (1080p, bot-check
+    # videos included); free tunnels before the paid savenow route.
+    order = [
+        ("gendownload", gendownload_stage),
+        ("vidssave", vidssave_stage),
+        ("cobalt", cobalt_stage),
+    ]
     if savenow_stage:
         order.append(("savenow", savenow_stage))
     if is_yt and not use_cookies:
@@ -747,6 +773,99 @@ def _youtube_id(url):
         url,
     )
     return m.group(1) if m else None
+
+
+def _gendownload(url, workdir, cb, deadline, state):
+    """Keyless tunnel via gendownload.com: extract formats, stream via them.
+
+    Their server fetches metadata and hosts the bytes (dl.gendownload.com
+    stream tokens) — proven working from this egress for bot-check-blocked
+    YouTube videos, up to 1080p mp4.
+    """
+    if time.time() > deadline - 30:
+        return None
+    cb(3, "Resolving video link…")
+    j = None
+    last_err = None
+    for attempt, to in ((1, 25), (2, 35)):
+        if time.time() > deadline - 25:
+            break
+        try:
+            r = requests.post(
+                "https://gendownload.com/api/extract",
+                json={"url": url},
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": _UA,
+                },
+                timeout=(8, to),
+                proxies=_proxies(),
+            )
+            j = r.json()
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"extract {type(exc).__name__}"
+            j = None
+            continue
+        if isinstance(j, dict) and j.get("formats"):
+            break
+        last_err = str(
+            (j or {}).get("error")
+            or (j or {}).get("message")
+            or "no formats"
+        )[:120]
+        j = None
+        if r.status_code == 200:
+            break  # definitive API answer — retrying won't change it
+    if not isinstance(j, dict) or not j.get("formats"):
+        state["hint"] = f"Gendownload: {last_err or 'extract failed'}"
+        return None
+    if j.get("title") and not state.get("title"):
+        state["title"] = str(j["title"])
+
+    def _res(f):
+        m = re.match(r"(\d+)", str(f.get("label") or "0"))
+        return int(m.group(1)) if m else 0
+
+    vids = [f for f in j["formats"] if f.get("type") == "video" and f.get("url")]
+    vids.sort(key=_res, reverse=True)
+    if not vids:
+        state["hint"] = "Gendownload: no video formats offered"
+        return None
+
+    for f in vids[:3]:
+        if time.time() > deadline - 18:
+            break
+        cb(8, "Downloading video…")
+        try:
+            with requests.get(
+                f["url"],
+                headers={"User-Agent": _UA, "Referer": "https://gendownload.com/"},
+                proxies=_proxies(),
+                timeout=(8, 60),
+                stream=True,
+            ) as resp:
+                if resp.status_code not in (200, 206):
+                    state["hint"] = (
+                        f"Gendownload: stream HTTP {resp.status_code}"
+                    )
+                    _log(
+                        f"gendownload stream[{f.get('label')}] "
+                        f"HTTP {resp.status_code}"
+                    )
+                    continue
+                path = _save_response(resp, workdir, cb, source_url=f["url"])
+                if path:
+                    return path
+        except DownloadError as exc:
+            state["hint"] = f"Gendownload: {exc}"
+            _log(f"gendownload stream[{f.get('label')}]: {exc}")
+            continue
+        except Exception as exc:  # noqa: BLE001
+            state["hint"] = f"Gendownload: {type(exc).__name__}"
+            _log(f"gendownload stream[{f.get('label')}]: {type(exc).__name__}")
+            continue
+    return None
 
 
 def _cobalt(url, workdir, cb, deadline, state):

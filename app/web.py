@@ -389,6 +389,43 @@ def api_probe():
     return jsonify(out)
 
 
+@bp.route("/api/testfetch")
+def api_testfetch():
+    """Run the full download pipeline for a YouTube URL; report outcome + logs."""
+    import shutil
+    import tempfile
+    import time
+
+    url = (request.args.get("video") or "").strip()
+    if not downloader._youtube_id(url):
+        return jsonify(error="pass ?video=<youtube url>"), 400
+    wd = tempfile.mkdtemp(prefix="tf_")
+    t0 = time.time()
+    logs = []
+    orig_log = downloader._log
+    downloader._log = lambda m: logs.append(str(m))
+    try:
+        path = downloader.download(url, wd)
+        size = os.path.getsize(path) if path and os.path.exists(path) else 0
+        return jsonify(
+            ok=True,
+            file=os.path.basename(path),
+            size=size,
+            elapsed=round(time.time() - t0, 1),
+            logs=logs,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(
+            ok=False,
+            error=str(exc)[:600],
+            elapsed=round(time.time() - t0, 1),
+            logs=logs,
+        )
+    finally:
+        downloader._log = orig_log
+        shutil.rmtree(wd, ignore_errors=True)
+
+
 @bp.route("/api/status/<job_id>")
 def api_status(job_id):
     job = jobs.get(job_id)
