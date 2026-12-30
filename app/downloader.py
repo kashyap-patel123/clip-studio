@@ -132,7 +132,7 @@ def download(url, workdir, progress=None, cookies_path=None):
 def _stage_inv(url, workdir, cb, deadline, state):
     try:
         # mirrors get their own sub-budget so they can't eat the whole fetch
-        mirror_deadline = min(deadline, time.time() + 40)
+        mirror_deadline = min(deadline, time.time() + 30)
         path = _invidious(url, workdir, cb, deadline=mirror_deadline)
         if path:
             return path
@@ -444,7 +444,7 @@ def _invidious(url, workdir, cb, deadline=None):
             for vitag, aitag in plans:
                 if deadline and time.time() > deadline - 8:
                     break
-                path = _inv_fetch(inst, vid, vitag, aitag, workdir, cb)
+                path = _inv_fetch(inst, vid, vitag, aitag, workdir, cb, deadline)
                 if path:
                     return path
 
@@ -454,7 +454,7 @@ def _invidious(url, workdir, cb, deadline=None):
                 if hls.startswith("/"):
                     hls = inst + hls
                 cb(6, "Downloading video via mirror (HLS)…")
-                path = _ffmpeg_fetch(hls, workdir)
+                path = _ffmpeg_fetch(hls, workdir, deadline)
                 if path:
                     return path
         except Exception:  # noqa: BLE001 - dead instance, try the next one
@@ -462,17 +462,22 @@ def _invidious(url, workdir, cb, deadline=None):
     return None
 
 
-def _inv_grab(inst, vid, itag, workdir, tag):
+def _inv_grab(inst, vid, itag, workdir, tag, deadline=None):
     """Download one itag through the instance's proxied endpoint."""
+    if deadline and time.time() > deadline:
+        return None
     url = (
         f"{inst}/latest_version?id={vid}&itag={itag}&local=true"
     )
+    timeout = 45
+    if deadline:
+        timeout = max(8, min(45, int(deadline - time.time())))
     try:
         with requests.get(
             url,
             headers={"User-Agent": _UA},
             proxies=_proxies(),
-            timeout=45,
+            timeout=timeout,
             stream=True,
         ) as resp:
             if resp.status_code != 200:
@@ -522,10 +527,12 @@ def _inv_merge(vpath, apath, workdir):
     return None
 
 
-def _inv_fetch(inst, vid, itag, aitag, workdir, cb):
+def _inv_fetch(inst, vid, itag, aitag, workdir, cb, deadline=None):
     """Fetch one plan (progressive file, or video+audio pair to merge)."""
+    if deadline and time.time() > deadline:
+        return None
     cb(5, f"Downloading video via mirror (itag {itag})…")
-    vpath = _inv_grab(inst, vid, itag, workdir, f"v{itag}")
+    vpath = _inv_grab(inst, vid, itag, workdir, f"v{itag}", deadline)
     if not vpath:
         return None
     if not aitag:
@@ -538,7 +545,7 @@ def _inv_fetch(inst, vid, itag, aitag, workdir, cb):
             return final
         except OSError:
             return vpath
-    apath = _inv_grab(inst, vid, aitag, workdir, f"a{aitag}")
+    apath = _inv_grab(inst, vid, aitag, workdir, f"a{aitag}", deadline)
     if not apath:
         try:
             os.remove(vpath)
@@ -557,10 +564,12 @@ def _inv_fetch(inst, vid, itag, aitag, workdir, cb):
     return None
 
 
-def _ffmpeg_fetch(url, workdir):
+def _ffmpeg_fetch(url, workdir, deadline=None):
     """Grab an HLS stream with ffmpeg (stream copy — no re-encode)."""
     import subprocess
 
+    if deadline and time.time() > deadline:
+        return None
     out = os.path.join(workdir, "source.mp4")
     env = dict(os.environ)
     if config.PROXY_URL:
@@ -575,7 +584,11 @@ def _ffmpeg_fetch(url, workdir):
             text=True,
             encoding="utf-8",
             errors="ignore",
-            timeout=600,
+            timeout=(
+                max(15, min(120, int(deadline - time.time())))
+                if deadline
+                else 600
+            ),
             env=env,
         )
     except Exception:  # noqa: BLE001
