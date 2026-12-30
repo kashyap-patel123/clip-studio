@@ -11,8 +11,11 @@ import os
 import re
 import sys
 import time
+import warnings
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+import urllib3
 
 from . import config
 
@@ -78,31 +81,10 @@ def _cobalt_instances():
     apis = []
     for u in _COBALT_LIST_URLS:
         try:
-            r = requests.get(
-                u,
-                headers={
-                    "User-Agent": (
-                        "clip-studio/1.0 "
-                        "(+https://github.com/kashyap-patel123/clip-studio)"
-                    )
-                },
-                timeout=12,
-                proxies=_proxies(),
-                verify=False,  # their cert chain fails strict validation here
-            )
-            # up to two JS-challenge hops (signed window.location.replace)
-            for _hop in range(2):
-                text = r.text or ""
-                if "window.location.replace" not in text:
-                    break
-                m = re.search(r"window\.location\.replace\('([^']+)'\)", text)
-                if not m:
-                    break
-                nxt = m.group(1)
-                if nxt.startswith("/"):
-                    nxt = "https://instances.cobalt.best" + nxt
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
                 r = requests.get(
-                    nxt,
+                    u,
                     headers={
                         "User-Agent": (
                             "clip-studio/1.0 "
@@ -111,8 +93,31 @@ def _cobalt_instances():
                     },
                     timeout=12,
                     proxies=_proxies(),
-                    verify=False,
+                    verify=False,  # their cert chain fails strict validation here
                 )
+                # up to two JS-challenge hops (signed window.location.replace)
+                for _hop in range(2):
+                    text = r.text or ""
+                    if "window.location.replace" not in text:
+                        break
+                    m = re.search(r"window\.location\.replace\('([^']+)'\)", text)
+                    if not m:
+                        break
+                    nxt = m.group(1)
+                    if nxt.startswith("/"):
+                        nxt = "https://instances.cobalt.best" + nxt
+                    r = requests.get(
+                        nxt,
+                        headers={
+                            "User-Agent": (
+                                "clip-studio/1.0 "
+                                "(+https://github.com/kashyap-patel123/clip-studio)"
+                            )
+                        },
+                        timeout=12,
+                        proxies=_proxies(),
+                        verify=False,
+                    )
             data = r.json()
             if isinstance(data, dict) and isinstance(data.get("instances"), list):
                 items = data["instances"]
@@ -201,7 +206,7 @@ def download(url, workdir, progress=None, cookies_path=None, meta=None):
     """
     url = validate_url(url)
     deadline = time.time() + _FETCH_BUDGET_S
-    state = {"err": None, "rate": False}
+    state = {"err": None, "rate": False, "geo": False}
 
     def cb(pct, stage):
         if progress:
@@ -316,8 +321,13 @@ def _stage_ytdlp(url, workdir, cb, cookies_path, deadline, state):
             geo = bool(
                 re.search(r"not made this video available|geo.restrict", msg, re.I)
             )
+            if geo:
+                state["geo"] = True
+                # Switching player clients never bypasses an IP geo-block.
+                _log("yt-dlp: geo-restricted on server IP — stopping client rotation")
+                break
             if i < len(_CLIENT_ATTEMPTS) - 1:
-                time.sleep(0 if geo else (5 if hit else 1.5))
+                time.sleep(5 if hit else 1.5)
     return None
 
 
@@ -338,21 +348,34 @@ def _stage_direct(url, workdir, cb, state):
 
 
 def _stage_proxy(url, workdir, cb, deadline, state, cookies_path):
-    """Last resort: one yt-dlp attempt through a free public proxy.
+    """Last resort: yt-dlp through a working free public proxy.
 
     Proxies are only used WITHOUT cookies — routing your session cookies
     through random free proxies would expose your account.
     """
-    if cookies_path or config.PROXY_URL:
+    if cookies_path:
+        _log("proxy: skipped (cookies attached)")
+        return None
+    if config.PROXY_URL:
+        _log("proxy: skipped (PROXY_URL already configured)")
         return None
     if time.time() > deadline - 25:
+        _log("proxy: skipped (not enough time left in budget)")
         return None
     cb(10, "Trying alternate connections…")
-    for proxy in _free_proxies()[:8]:
+    india_only = bool(state.get("geo"))
+    candidates = _free_proxies(india_only=india_only)
+    if not candidates:
+        _log(f"proxy: no free {'India ' if india_only else ''}proxies fetched")
+        return None
+    working = _find_working_proxies(candidates[:30], max_working=3, timeout=4)
+    _log(
+        f"proxy: probed {min(len(candidates), 30)} "
+        f"{'India ' if india_only else ''}proxies -> {len(working)} reached YouTube"
+    )
+    for proxy in working:
         if time.time() > deadline - 12:
             break
-        if not _proxy_reaches_youtube(proxy):
-            continue
         try:
             path = _ytdlp(url, workdir, cb, None, None, proxy=proxy, state=state)
             if path:
@@ -362,10 +385,29 @@ def _stage_proxy(url, workdir, cb, deadline, state, cookies_path):
             if state["err"] is None or "429" in msg:
                 state["err"] = exc
             state["rate"] = state["rate"] or ("429" in msg or "403" in msg)
+            _log(f"proxy {proxy}: {msg[:120]}")
     return None
 
 
-def _free_proxies():
+def _find_working_proxies(proxies, max_working=3, timeout=4):
+    """Probe candidates in parallel and return up to max_working that reach YouTube."""
+    if not proxies:
+        return []
+    working = []
+    with ThreadPoolExecutor(max_workers=min(12, len(proxies))) as pool:
+        futs = {pool.submit(_proxy_reaches_youtube, p, timeout): p for p in proxies}
+        for fut in as_completed(futs):
+            try:
+                if fut.result():
+                    working.append(futs[fut])
+                    if len(working) >= max_working:
+                        break
+            except Exception:  # noqa: BLE001
+                continue
+    return working
+
+
+def _free_proxies(india_only=False):
     """Free public proxies — Indian ones first (they dodge geo blocks too)."""
     sources = [
         # Indian proxies first — they dodge geo-restricted uploads too
@@ -375,11 +417,13 @@ def _free_proxies():
         "&country=in&ssl=all&anonymity=all",
         "https://proxylist.geonode.com/api/proxy-list?limit=40&page=1"
         "&sort_by=lastChecked&sort_type=desc&country=IN&protocols=http%2Chttps",
-        # general fallbacks
-        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
-        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http"
-        "&country=all&ssl=all&anonymity=elite",
     ]
+    if not india_only:
+        sources += [
+            "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+            "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http"
+            "&country=all&ssl=all&anonymity=elite",
+        ]
     found = []
     for src in sources:
         try:
@@ -404,19 +448,19 @@ def _free_proxies():
                 )
         except Exception:  # noqa: BLE001
             continue
-        if len(found) >= 25:
+        if len(found) >= 40:
             break
     return list(dict.fromkeys(found))
 
 
-def _proxy_reaches_youtube(proxy):
-    """4-second probe: can this proxy reach YouTube at all?"""
+def _proxy_reaches_youtube(proxy, timeout=4):
+    """Short probe: can this proxy reach YouTube at all?"""
     try:
         r = requests.get(
             "https://www.youtube.com/generate_204",
             headers={"User-Agent": _UA},
             proxies={"http": proxy, "https": proxy},
-            timeout=4,
+            timeout=timeout,
         )
         return r.status_code == 204
     except Exception:  # noqa: BLE001
@@ -575,6 +619,7 @@ def _vidssave(url, workdir, cb, deadline, state):
             attempt == 1
             and time.time() - t0 < 15
             and time.time() <= deadline - 45
+            and "parse: failed" not in (state.get("hint") or "").lower()
         ):
             _log(f"vidssave attempt 1 failed fast ({state.get('hint')}) — retrying")
             continue

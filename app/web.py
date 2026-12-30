@@ -391,7 +391,11 @@ def api_probe():
 
 @bp.route("/api/testfetch")
 def api_testfetch():
-    """Run the full download pipeline for a YouTube URL; report outcome + logs."""
+    """Run the full download pipeline for a YouTube URL; report outcome + logs.
+
+    ?maxmb=N — resolve formats but stream at most N MB (proves sustained
+    throughput on long videos without waiting for the whole file).
+    """
     import shutil
     import tempfile
     import time
@@ -399,12 +403,92 @@ def api_testfetch():
     url = (request.args.get("video") or "").strip()
     if not downloader._youtube_id(url):
         return jsonify(error="pass ?video=<youtube url>"), 400
+    maxmb = 0
+    try:
+        maxmb = max(0, int(request.args.get("maxmb") or 0))
+    except ValueError:
+        pass
     wd = tempfile.mkdtemp(prefix="tf_")
     t0 = time.time()
     logs = []
     orig_log = downloader._log
     downloader._log = lambda m: logs.append(str(m))
     try:
+        if maxmb > 0:
+            cap = maxmb * 1024 * 1024
+            logs.append("routes: gendownload (capped probe)")
+            r = requests.post(
+                "https://gendownload.com/api/extract",
+                json={"url": url},
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": downloader._UA,
+                },
+                timeout=(8, 30),
+                proxies=downloader._proxies(),
+            )
+            j = r.json()
+            if not j.get("formats"):
+                return jsonify(
+                    ok=False,
+                    error=f"extract: {j.get('error') or 'no formats'}",
+                    elapsed=round(time.time() - t0, 1),
+                    logs=logs,
+                )
+            vids = [
+                f
+                for f in j["formats"]
+                if f.get("type") == "video" and f.get("url")
+            ]
+
+            def _res(f):
+                m = re.match(r"(\d+)", str(f.get("label") or "0"))
+                return int(m.group(1)) if m else 0
+
+            vids.sort(key=_res, reverse=True)
+            got = 0
+            ctype = ""
+            stopped = False
+            last_err = ""
+            for f in vids[:3]:
+                try:
+                    with requests.get(
+                        f["url"],
+                        headers={
+                            "User-Agent": downloader._UA,
+                            "Referer": "https://gendownload.com/",
+                        },
+                        proxies=downloader._proxies(),
+                        timeout=(8, 30),
+                        stream=True,
+                    ) as resp:
+                        if resp.status_code not in (200, 206):
+                            last_err = f"stream HTTP {resp.status_code}"
+                            continue
+                        ctype = resp.headers.get("Content-Type", "")
+                        got = 0
+                        for chunk in resp.iter_content(256 * 1024):
+                            got += len(chunk)
+                            if got >= cap:
+                                stopped = True
+                                break
+                        if got:
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = f"stream {type(exc).__name__}"
+                    continue
+            return jsonify(
+                ok=got > 0,
+                title=j.get("title"),
+                label=vids[0].get("label") if vids else None,
+                bytes=got,
+                capped=stopped,
+                ctype=ctype,
+                error=last_err or None,
+                elapsed=round(time.time() - t0, 1),
+                logs=logs,
+            )
         path = downloader.download(url, wd)
         size = os.path.getsize(path) if path and os.path.exists(path) else 0
         return jsonify(
