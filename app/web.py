@@ -198,96 +198,149 @@ def api_diag():
 
 @bp.route("/api/probe")
 def api_probe():
-    """Deep probe of every candidate tunnel FROM THIS SERVER (no file downloads).
-
-    Returns raw status/snippets so we can see exactly which services are
-    alive from this egress and what their APIs currently return.
-    """
+    """Deep probe of every candidate tunnel FROM THIS SERVER (no file downloads)."""
     import time
     from urllib.parse import quote as _quote
 
-    TEST = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
-    px = downloader._proxies()
     UA = downloader._UA
+    px = downloader._proxies()
     out = {}
 
-    # ---- vidssave: homepage + JS auth + parse (both param variants) ----
+    def _j(r):
+        try:
+            return r.json()
+        except Exception:  # noqa: BLE001
+            return {"_body": r.text[:300]}
+
+    # ---- gendownload: extract for public / bot-check / geo videos + stream
+    #      fetchability (Range request) + full format list ----
+    gd = {}
+    videos = {
+        "public": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        "botcheck": "https://www.youtube.com/watch?v=MQz36w_8zJY",
+        "geo_in": "https://www.youtube.com/watch?v=wNvSBq81pZQ",
+    }
+    for name, u in videos.items():
+        try:
+            r = requests.post(
+                "https://gendownload.com/api/extract",
+                json={"url": u},
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": UA,
+                },
+                timeout=30,
+                proxies=px,
+            )
+            j = _j(r)
+            entry = {"http": r.status_code}
+            if isinstance(j, dict) and j.get("formats"):
+                entry["title"] = j.get("title")
+                entry["formats"] = [
+                    f"{f.get('label')}.{f.get('ext')}"
+                    for f in j["formats"][:12]
+                ]
+                # try streaming the best mp4
+                vids = [
+                    f
+                    for f in j["formats"]
+                    if f.get("type") == "video" and f.get("ext") == "mp4"
+                ] or [f for f in j["formats"] if f.get("type") == "video"]
+                if vids:
+                    best = vids[0]
+                    sr = requests.get(
+                        best["url"],
+                        headers={"User-Agent": UA, "Range": "bytes=0-2048"},
+                        timeout=25,
+                        proxies=px,
+                        stream=True,
+                    )
+                    entry["stream"] = {
+                        "http": sr.status_code,
+                        "type": sr.headers.get("Content-Type"),
+                        "len": sr.headers.get("Content-Length")
+                        or sr.headers.get("Content-Range"),
+                        "label": best.get("label"),
+                    }
+                    sr.close()
+            else:
+                entry["resp"] = str(j)[:300]
+            gd[name] = entry
+        except Exception as exc:  # noqa: BLE001
+            gd[name] = type(exc).__name__
+    out["gendownload"] = gd
+
+    # ---- vidssave: fetch ALL js chunks, grep for current API params ----
     vs = {}
     try:
         r = requests.get(
             "https://vidssave.com/", headers={"User-Agent": UA}, timeout=15, proxies=px
         )
-        vs["home_http"] = r.status_code
-        js_urls = re.findall(r'src="(/assets/[^"]+\.js[^"]*)"', r.text) or re.findall(
-            r'src="([^"]+\.js[^"]*)"', r.text
+        vs["home"] = r.status_code
+        js_urls = sorted(
+            set(re.findall(r'https://res\.vidssave\.com/[^"\']+\.js', r.text))
+            | set(re.findall(r'src="(/[^"]+\.js[^"]*)"', r.text))
         )
-        vs["js_files"] = js_urls[:6]
-        found = {"auth": set(), "paths": set(), "hosts": set()}
-        for u in js_urls[:5]:
+        vs["js_count"] = len(js_urls)
+        found = {"auth": set(), "paths": set(), "hosts": set(), "status_codes": set()}
+        for u in js_urls[:30]:
             try:
                 full = "https://vidssave.com" + u if u.startswith("/") else u
                 rj = requests.get(
-                    full, headers={"User-Agent": UA}, timeout=15, proxies=px
+                    full, headers={"User-Agent": UA}, timeout=12, proxies=px
                 )
+                t = rj.text
                 found["auth"] |= set(
-                    re.findall(r'auth["\']?\s*[:=]\s*["\']([0-9a-f]{8})["\']', rj.text)
+                    re.findall(r'auth["\']?\s*[:=]\s*["\']([0-9a-f]{6,})["\']', t)
                 )
-                found["auth"] |= set(re.findall(r'(4c9b7d2[0-9a-f])', rj.text))
                 found["paths"] |= set(
-                    re.findall(r'["\']([^"\']*contentsite[^"\']*)["\']', rj.text)
+                    re.findall(r'["\']([^"\']*(?:contentsite|media/parse|media/download)[^"\']*)["\']', t)
                 )
-                found["hosts"] |= set(re.findall(r'api-[a-z]+\.vidssave\.com', rj.text))
+                found["hosts"] |= set(re.findall(r'api-[a-z]+\.vidssave\.com', t))
+                found["status_codes"] |= set(re.findall(r'status_code["\']?\s*[:=]\s*["\'](\w+)["\']', t))
+                found["sse"] = set(re.findall(r'sse/[^"\']+', t))
             except Exception:  # noqa: BLE001
                 continue
-        vs["js_auth"] = sorted(found["auth"])[:10]
-        vs["js_paths"] = sorted(found["paths"])[:10]
+        vs["js_auth"] = sorted(found["auth"])[:12]
+        vs["js_paths"] = sorted(found["paths"])[:12]
         vs["js_hosts"] = sorted(found["hosts"])[:6]
+        vs["js_status_codes"] = sorted(found["status_codes"])[:15]
+        vs["js_sse"] = sorted(found.get("sse", []))[:6]
     except Exception as exc:  # noqa: BLE001
-        vs["home_err"] = f"{type(exc).__name__}: {str(exc)[:150]}"
+        vs["err"] = f"{type(exc).__name__}: {str(exc)[:150]}"
 
-    for variant, extra in (("with_ne", {"no_encrypt": "1"}), ("no_ne", {})):
-        try:
-            rp = requests.post(
-                "https://api.vidssave.com/api/contentsite_api/media/parse",
-                data={
-                    "hostname": "vidssave.com",
-                    "auth": "4c9b7d21",
-                    "domain": "api-ak.vidssave.com",
-                    "origin": "source",
-                    "link": TEST,
-                    **extra,
-                },
-                headers={
-                    "User-Agent": UA,
-                    "Origin": "https://vidssave.com",
-                    "Referer": "https://vidssave.com/",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-                timeout=20,
-                proxies=px,
-            )
-            try:
-                j = rp.json()
-                d = j.get("data")
-                vs[f"parse_{variant}"] = {
-                    "http": rp.status_code,
-                    "status": j.get("status"),
-                    "msg": j.get("msg"),
-                    "data_type": type(d).__name__,
-                    "raw": str(j)[:350],
-                }
-            except Exception:  # noqa: BLE001
-                vs[f"parse_{variant}"] = {"http": rp.status_code, "body": rp.text[:250]}
-        except Exception as exc:  # noqa: BLE001
-            vs[f"parse_{variant}"] = type(exc).__name__
+    # parse again with any auth discovered above
+    auth = (vs.get("js_auth") or ["4c9b7d21"])[0]
+    try:
+        rp = requests.post(
+            "https://api.vidssave.com/api/contentsite_api/media/parse",
+            data={
+                "hostname": "vidssave.com",
+                "auth": auth,
+                "domain": "api-ak.vidssave.com",
+                "origin": "source",
+                "link": videos["public"],
+                "no_encrypt": "1",
+            },
+            headers={
+                "User-Agent": UA,
+                "Origin": "https://vidssave.com",
+                "Referer": "https://vidssave.com/",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            timeout=20,
+            proxies=px,
+        )
+        vs["parse"] = {"http": rp.status_code, "auth_used": auth, **_j(rp)}
+        vs["parse"] = {k: str(v)[:200] for k, v in vs["parse"].items()}
+    except Exception as exc:  # noqa: BLE001
+        vs["parse"] = type(exc).__name__
     out["vidssave"] = vs
 
-    # ---- cobalt tracker: status + shape of each candidate URL ----
+    # ---- cobalt tracker (verify=False: their chain fails strict validation) ----
     trk = {}
-    for u in downloader._COBALT_LIST_URLS + [
-        "https://instances.cobalt.best/api",
-        "https://cobalt.directory/api/instances",
-    ]:
+    for u in downloader._COBALT_LIST_URLS:
         try:
             r = requests.get(
                 u,
@@ -299,169 +352,39 @@ def api_probe():
                 },
                 timeout=12,
                 proxies=px,
+                verify=False,
             )
             entry = {"http": r.status_code}
             if r.status_code == 200:
                 try:
                     data = r.json()
-                    entry["json_type"] = type(data).__name__
-                    entry["len"] = len(data)
-                    entry["sample"] = str(data)[:400]
+                    items = (
+                        data
+                        if isinstance(data, list)
+                        else (data.get("instances") or [])
+                        if isinstance(data, dict)
+                        else []
+                    )
+                    authfree = [
+                        str(i.get("api"))
+                        for i in items
+                        if isinstance(i, dict)
+                        and i.get("api")
+                        and not (i.get("info") or {}).get("auth")
+                        and (i.get("services") or {}).get("youtube") is True
+                        and i.get("online") is not False
+                    ]
+                    entry["total"] = len(items)
+                    entry["authfree_yt"] = authfree[:10]
+                    entry["sample"] = str(items[:1])[:300]
                 except Exception:  # noqa: BLE001
                     entry["body"] = r.text[:200]
             else:
                 entry["body"] = r.text[:150]
             trk[u] = entry
         except Exception as exc:  # noqa: BLE001
-            trk[u] = type(exc).__name__
+            trk[u] = f"{type(exc).__name__}: {str(exc)[:120]}"
     out["cobalt_tracker"] = trk
-
-    # ---- loader.to: download.php + progress poll ----
-    ld = {}
-    try:
-        r = requests.get(
-            "https://loader.to/ajax/download.php",
-            params={"button": 1, "start": 1, "end": 1, "format": "1080", "url": TEST},
-            headers={"Accept": "application/json", "User-Agent": UA},
-            timeout=20,
-            proxies=px,
-        )
-        ld["http"] = r.status_code
-        try:
-            j = r.json()
-            ld["resp"] = str(j)[:350]
-            pid = j.get("id")
-            if pid:
-                for _ in range(5):
-                    time.sleep(2)
-                    for base in (
-                        "https://loader.to/ajax/progress.php",
-                        "https://p.oceansaver.in/ajax/progress.php",
-                    ):
-                        try:
-                            pr = requests.get(
-                                base,
-                                params={"id": pid},
-                                headers={"Accept": "application/json", "User-Agent": UA},
-                                timeout=10,
-                                proxies=px,
-                            )
-                            pj = pr.json()
-                            ld["progress"] = str(pj)[:350]
-                            if pj.get("download_url") or pj.get("success") in (
-                                1,
-                                True,
-                                "1",
-                            ):
-                                break
-                        except Exception:  # noqa: BLE001
-                            continue
-                    if ld.get("progress", "").find("download_url") >= 0:
-                        break
-        except Exception:  # noqa: BLE001
-            ld["body"] = r.text[:300]
-    except Exception as exc:  # noqa: BLE001
-        ld["err"] = type(exc).__name__
-    out["loader"] = ld
-
-    # ---- kibelt (keyless cobalt fork): GET path + POST / ----
-    kb = {}
-    try:
-        r = requests.post(
-            "https://dl.kibe.lol/",
-            json={
-                "url": TEST,
-                "videoQuality": "1080",
-                "downloadMode": "auto",
-                "alwaysProxy": True,
-            },
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "User-Agent": UA,
-            },
-            timeout=20,
-            proxies=px,
-        )
-        kb["post_http"] = r.status_code
-        try:
-            body = r.json()
-        except Exception:  # noqa: BLE001
-            body = r.text
-        kb["post"] = str(body)[:350]
-    except Exception as exc:  # noqa: BLE001
-        kb["post_err"] = type(exc).__name__
-    try:
-        r = requests.get(
-            "https://dl.kibe.lol/" + _quote(TEST, safe=""),
-            headers={"Accept": "application/json", "User-Agent": UA},
-            timeout=20,
-            proxies=px,
-        )
-        kb["get_http"] = r.status_code
-        kb["get"] = r.text[:350]
-    except Exception as exc:  # noqa: BLE001
-        kb["get_err"] = type(exc).__name__
-    out["kibelt"] = kb
-
-    # ---- devyasinx free API: api.txt → /ffx/ ----
-    dx = {}
-    try:
-        rt = requests.get(
-            "https://raw.githubusercontent.com/devyasinx/free-video-downloader-api/main/api.txt",
-            timeout=12,
-            proxies=px,
-        )
-        base = (rt.text or "").strip().splitlines()[0].strip() if rt.text else ""
-        dx["base"] = base
-        if base.startswith("http"):
-            r = requests.get(
-                base.rstrip("/") + "/ffx/" + _quote(TEST, safe=""),
-                headers={"Accept": "application/json", "User-Agent": UA},
-                timeout=25,
-                proxies=px,
-            )
-            dx["http"] = r.status_code
-            dx["resp"] = r.text[:400]
-    except Exception as exc:  # noqa: BLE001
-        dx["err"] = type(exc).__name__
-    out["devyasinx"] = dx
-
-    # ---- gendownload: POST /api/extract ----
-    gd = {}
-    try:
-        r = requests.post(
-            "https://gendownload.com/api/extract",
-            json={"url": TEST},
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "User-Agent": UA,
-            },
-            timeout=25,
-            proxies=px,
-        )
-        gd["http"] = r.status_code
-        gd["resp"] = r.text[:400]
-    except Exception as exc:  # noqa: BLE001
-        gd["err"] = type(exc).__name__
-    out["gendownload"] = gd
-
-    # ---- freeapi.pro: GET /api/alldl ----
-    fp = {}
-    try:
-        r = requests.get(
-            "https://freeapi.pro/api/alldl",
-            params={"url": TEST},
-            headers={"Accept": "application/json", "User-Agent": UA},
-            timeout=25,
-            proxies=px,
-        )
-        fp["http"] = r.status_code
-        fp["resp"] = r.text[:400]
-    except Exception as exc:  # noqa: BLE001
-        fp["err"] = type(exc).__name__
-    out["freeapi"] = fp
 
     return jsonify(out)
 
