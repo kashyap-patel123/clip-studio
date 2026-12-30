@@ -96,6 +96,11 @@ def download(url, workdir, progress=None, cookies_path=None):
     yt_stage = lambda: _stage_ytdlp(url, workdir, cb, cookies_path, deadline, state)
     direct_stage = (lambda: _stage_direct(url, workdir, cb, state)) if not is_yt else None
     proxy_stage = lambda: _stage_proxy(url, workdir, cb, deadline, state, cookies_path)
+    savenow_stage = (
+        (lambda: _savenow(url, workdir, cb, deadline, state))
+        if config.SAVENOW_API_KEY
+        else None
+    )
 
     # Without cookies our IP is usually already rate-limited → try mirrors
     # (third-party egress) first. With cookies yt-dlp normally succeeds fast.
@@ -105,6 +110,7 @@ def download(url, workdir, progress=None, cookies_path=None):
         order = [yt_stage, inv_stage]  # mirrors can still dodge a geo block
     else:
         order = [yt_stage]
+    order = [savenow_stage] + order if savenow_stage else order
     order += [direct_stage, proxy_stage]
 
     for stage in order:
@@ -116,12 +122,14 @@ def download(url, workdir, progress=None, cookies_path=None):
         if path:
             return path
 
+    hint = f" [{state['hint']}]" if state.get("hint") else ""
     if state["rate"] or (state["err"] and "429" in str(state["err"])):
         raise DownloadError(
             _friendly(state["err"] or Exception("HTTP 429"), rate_limited=True)
+            + hint
         )
     if state["err"]:
-        raise DownloadError(_friendly(state["err"]))
+        raise DownloadError(_friendly(state["err"]) + hint)
     raise DownloadError(
         "Could not download that link. Use a public video page "
         "(YouTube, Facebook, Instagram, TikTok…) or a direct .mp4 URL — "
@@ -267,6 +275,94 @@ def _proxy_reaches_youtube(proxy):
         return r.status_code == 204
     except Exception:  # noqa: BLE001
         return False
+
+
+def _savenow(url, workdir, cb, deadline, state):
+    """Premium tunnel route via video-download-api.com (p.savenow.to).
+
+    Their servers fetch the video (their egress, their IP reputation) — the
+    same mechanism every 'works without cookies' downloader site uses.
+    Requires SAVENOW_API_KEY; skipped entirely when unset.
+    """
+    key = config.SAVENOW_API_KEY
+    if not key or time.time() > deadline - 30:
+        return None
+    cb(2, "Preparing download…")
+    try:
+        r = requests.get(
+            "https://p.savenow.to/api/v2/download",
+            params={"format": "1080", "url": url, "apikey": key},
+            headers={"User-Agent": _UA, "Accept": "application/json"},
+            proxies=_proxies(),
+            timeout=20,
+        )
+        data = {}
+        try:
+            data = r.json()
+        except Exception:  # noqa: BLE001
+            pass
+        if r.status_code != 200 or not data.get("progress_url"):
+            msg = str(
+                data.get("message")
+                or data.get("error")
+                or f"HTTP {r.status_code}"
+            )
+            hint = f"Premium route: {msg}"
+            if data.get("top_up_url"):
+                hint += f" ({data['top_up_url']})"
+            state["hint"] = hint
+            return None
+        progress_url = data["progress_url"]
+    except Exception as exc:  # noqa: BLE001
+        if state["err"] is None:
+            state["err"] = exc
+        return None
+
+    poll_until = min(deadline, time.time() + 75)
+    while time.time() < poll_until:
+        try:
+            pr = requests.get(
+                progress_url,
+                headers={"User-Agent": _UA, "Accept": "application/json"},
+                proxies=_proxies(),
+                timeout=15,
+            )
+            pj = pr.json()
+        except Exception:  # noqa: BLE001
+            time.sleep(1.5)
+            continue
+        prog = int(pj.get("progress") or 0)
+        cb(min(2 + int(prog / 1000 * 12), 14), f"Downloading… {prog // 10}%")
+        if prog >= 1000:
+            ok = pj.get("success") in (1, True, "1", "true")
+            durl = str(pj.get("download_url") or "")
+            if ok and durl:
+                cb(14, "Fetching prepared file…")
+                try:
+                    with requests.get(
+                        durl,
+                        headers={"User-Agent": _UA},
+                        proxies=_proxies(),
+                        timeout=60,
+                        stream=True,
+                    ) as resp:
+                        return _save_response(
+                            resp, workdir, cb, source_url=durl
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    if state["err"] is None:
+                        state["err"] = exc
+                    return None
+            msg = str(pj.get("message") or pj.get("text") or "job failed")
+            hint = f"Premium route: {msg}"
+            if pj.get("error_code"):
+                hint += f" [{pj['error_code']}]"
+            if pj.get("top_up_url"):
+                hint += f" ({pj['top_up_url']})"
+            state["hint"] = hint
+            return None
+        time.sleep(1.5)
+    return None  # still running — never resubmit (a new request charges again)
 
 
 def _friendly(err, rate_limited=False):

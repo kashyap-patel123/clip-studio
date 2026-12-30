@@ -7,6 +7,8 @@ services:
     healthCheckPath: /
     envVars:
       - key: GROQ_API_KEY
+        sync: false
+      - key: SAVENOW_API_KEY
         sync: false          # paste your key in the Render dashboard after creating the service
       - key: SUBTITLE_FONT
         value: "Liberation Sans"

@@ -74,6 +74,25 @@ your host's region is wrong (e.g. Render = USA). Two solutions:
      ```
    - Open `http://<your-public-ip>` — Indian IP, geo-restricted links work.
 
+## Reliable link downloads (recommended)
+
+Other downloader sites work without cookies because they **don't fetch from
+YouTube themselves** — they call a tunnel API whose servers do the fetching.
+We support the same mechanism via [video-download-api.com](https://video-download-api.com):
+
+1. Create a free account at https://video-download-api.com/register
+2. Copy your key from the dashboard
+3. Set it as an environment variable:
+   - **Render:** Environment → add `SAVENOW_API_KEY`
+   - **Local:** add `SAVENOW_API_KEY=...` to `.env`
+
+When the key is set, the app tries this route first (works without cookies,
+bypasses rate limits and geo blocks), then falls back to mirrors/proxies.
+
+Cost: free test credit on signup (~25 downloads, and the same video+format is
+free to retry within 1 hour during the test), then about **$0.0002 per
+download** (fractions of a cent). Failed jobs are never charged.
+
 ### Optional egress proxy
 
 Set the `PROXY_URL` environment variable to route **all** downloads

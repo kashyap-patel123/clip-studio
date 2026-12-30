@@ -132,6 +132,7 @@ def api_diag():
     out = {
         "groq_key": bool(config.GROQ_API_KEY),
         "proxy": config.PROXY_URL or None,
+        "savenow_key": bool(config.SAVENOW_API_KEY),
         "ffmpeg_exists": bool(config.ffmpeg_exe()),
     }
     try:

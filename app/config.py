@@ -51,6 +51,9 @@ GROQ_WHISPER_MODEL = os.environ.get("GROQ_WHISPER_MODEL", "whisper-large-v3-turb
 # Optional egress proxy for downloads (geo-restricted videos / rate limits):
 # e.g. PROXY_URL=socks5://127.0.0.1:1080  or  http://user:pass@host:port
 PROXY_URL = os.environ.get("PROXY_URL", "").strip()
+# Optional premium tunnel route (video-download-api.com / p.savenow.to).
+# Free test credit on signup; then ~$0.0002 per prepared download.
+SAVENOW_API_KEY = os.environ.get("SAVENOW_API_KEY", "").strip()
 
 WHISPER_LANGUAGE_CODES = {"hi": "hi", "en": "en", "hinglish": None}
 
