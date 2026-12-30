@@ -43,6 +43,88 @@ _INVIDIOUS = [
     "https://invidious.f5.si",
 ]
 
+# community cobalt instances (cobalt.directory) — keyless fallback list used
+# when the live instance tracker is unreachable; the tracker (which knows
+# which instances dropped auth requirements) is preferred at runtime
+_COBALT_APIS = [
+    "https://download.cloudwaddie.com",
+    "https://cobalt-api.meowing.de",
+    "https://cobalt-api.wbreiler.com",
+    "https://capi.3kh0.net",
+    "https://cobalt-alpha.canine.tools",
+    "https://api.cobalt.hackclub.com",
+    "https://cobaltapi.kittycat.boo",
+    "https://cobaltapi.squair.xyz",
+    "https://cobalt-api.lamps-dev.dev",
+    "https://api.cobalt.rpkiinval.id",
+]
+_COBALT_LIST_URLS = [
+    "https://instances.cobalt.best/api/instances.json",
+    "https://instances.cobalt.best/instances.json",
+]
+_COBALT_CACHE = {"t": 0.0, "apis": []}
+
+
+def _cobalt_instances():
+    """Live cobalt instance list: online, no auth, working YouTube, best first.
+
+    Cached for 10 minutes; falls back to the static list when the tracker
+    is unreachable. Many instances now require a JWT, so the live list
+    (info.auth == false) matters.
+    """
+    now = time.time()
+    if _COBALT_CACHE["apis"] and now - _COBALT_CACHE["t"] < 600:
+        return list(_COBALT_CACHE["apis"])
+    apis = []
+    for u in _COBALT_LIST_URLS:
+        try:
+            r = requests.get(
+                u,
+                headers={
+                    "User-Agent": (
+                        "clip-studio/1.0 "
+                        "(+https://github.com/kashyap-patel123/clip-studio)"
+                    )
+                },
+                timeout=12,
+                proxies=_proxies(),
+            )
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            items = data if isinstance(data, list) else list(data.values())
+            cands = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                api = str(it.get("api") or "").strip()
+                if not api:
+                    continue
+                if it.get("online") is False:
+                    continue
+                if (it.get("info") or {}).get("auth"):
+                    continue  # requires an API key/JWT
+                yt = (it.get("services") or {}).get("youtube")
+                if yt is not True:
+                    continue  # only instances verified working for YouTube
+                try:
+                    score = float(it.get("score") or 0)
+                except (TypeError, ValueError):
+                    score = 0.0
+                cands.append((score, api))
+            cands.sort(reverse=True)
+            apis = [
+                ("https://" + a.split("://", 1)[-1]) for _, a in cands[:8]
+            ]
+            if apis:
+                break
+        except Exception:  # noqa: BLE001 - tracker is best-effort
+            continue
+    if not apis:
+        apis = list(_COBALT_APIS)
+    _COBALT_CACHE.update(t=now, apis=apis)
+    return list(apis)
+
 _RATE_LIMIT_MSG = (
     "The site is rate-limiting this server (HTTP 429). Fixes that work: "
     "(1) attach your browser cookies.txt below — biggest improvement, "
@@ -109,10 +191,12 @@ def download(url, workdir, progress=None, cookies_path=None, meta=None):
         else None
     )
     vidssave_stage = lambda: _vidssave(url, workdir, cb, deadline, state)
+    cobalt_stage = lambda: _cobalt(url, workdir, cb, deadline, state)
 
     # order matters: our IP is rate-limited, so without cookies we try the
-    # mirrors (their egress) first; with cookies yt-dlp usually succeeds fast
-    order = [("vidssave", vidssave_stage)]
+    # tunnels (their egress) first; with cookies yt-dlp usually succeeds fast.
+    # free tunnels before the paid savenow route.
+    order = [("vidssave", vidssave_stage), ("cobalt", cobalt_stage)]
     if savenow_stage:
         order.append(("savenow", savenow_stage))
     if is_yt and not use_cookies:
@@ -167,9 +251,11 @@ def _stage_inv(url, workdir, cb, deadline, state):
         path = _invidious(url, workdir, cb, deadline=mirror_deadline, state=state)
         if path:
             return path
+        state["hint"] = "mirrors: no instance returned a stream"
     except Exception as exc:  # noqa: BLE001 - instances come and go
         if state["err"] is None:
             state["err"] = exc
+        state["hint"] = f"mirrors: {exc}"
     return None
 
 
@@ -435,9 +521,31 @@ def _vs_quality(x):
 
 
 def _vidssave(url, workdir, cb, deadline, state):
-    """Free keyless tunnel via Vidssave's public web API."""
+    """Free keyless tunnel via Vidssave's public web API.
+
+    One quick retry: their fetch task sometimes fails transiently (their
+    egress hitting YouTube throttling), which shows up as an instant
+    "failed" SSE event.
+    """
     if time.time() > deadline - 45:
         return None
+    t0 = time.time()
+    for attempt in (1, 2):
+        path = _vidssave_attempt(url, workdir, cb, deadline, state)
+        if path:
+            return path
+        if (
+            attempt == 1
+            and time.time() - t0 < 15
+            and time.time() <= deadline - 45
+        ):
+            _log(f"vidssave attempt 1 failed fast ({state.get('hint')}) — retrying")
+            continue
+        break
+    return None
+
+
+def _vidssave_attempt(url, workdir, cb, deadline, state):
     cb(2, "Resolving video link…")
     try:
         r = requests.post(
@@ -459,7 +567,7 @@ def _vidssave(url, workdir, cb, deadline, state):
             return None
         j = r.json()
         if j.get("status") != 1:
-            state["hint"] = f"VidsSave route: {j.get('msg') or 'parse failed'}"
+            state["hint"] = f"VidsSave route: parse: {j.get('msg') or 'bad status'}"
             return None
         data = _vs_data(j)
         if isinstance(data, dict) and data.get("title"):
@@ -504,7 +612,7 @@ def _vidssave(url, workdir, cb, deadline, state):
         task = _vs_data(j2)
         task_id = (task or {}).get("task_id")
         if j2.get("status") != 1 or not task_id:
-            state["hint"] = f"VidsSave route: {j2.get('msg') or 'no task'}"
+            state["hint"] = f"VidsSave route: task: {j2.get('msg') or 'no task id'}"
             return None
     except Exception as exc:  # noqa: BLE001
         state["hint"] = f"VidsSave route: {exc}"
@@ -533,27 +641,37 @@ def _vidssave(url, workdir, cb, deadline, state):
             timeout=(10, 15),
             stream=True,
         ) as sse:
-            if sse.status_code == 200:
-                for raw in sse.iter_lines(decode_unicode=True):
-                    if time.time() > poll_until:
-                        break
-                    if not raw or not raw.startswith("data:"):
-                        continue
-                    try:
-                        import json as _json
+            if sse.status_code != 200:
+                state["hint"] = f"VidsSave route: sse HTTP {sse.status_code}"
+                _log(state["hint"])
+                return None
+            for raw in sse.iter_lines(decode_unicode=True):
+                if time.time() > poll_until:
+                    break
+                if not raw or not raw.startswith("data:"):
+                    continue
+                try:
+                    import json as _json
 
-                        ev = _json.loads(raw[5:].strip())
-                    except Exception:  # noqa: BLE001
-                        continue
-                    if ev.get("download_link"):
-                        link = ev["download_link"]
-                        break
-                    if ev.get("status") in ("failed", "error") or ev.get("error"):
-                        state["hint"] = (
-                            "VidsSave route: "
-                            + str(ev.get("message") or ev.get("error") or "failed")
-                        )
-                        return None
+                    ev = _json.loads(raw[5:].strip())
+                except Exception:  # noqa: BLE001
+                    continue
+                if ev.get("download_link"):
+                    link = ev["download_link"]
+                    break
+                if ev.get("status") in ("failed", "error") or ev.get("error"):
+                    msg = str(
+                        ev.get("message")
+                        or ev.get("error")
+                        or ev.get("msg")
+                        or ev.get("status")
+                        or "failed"
+                    )
+                    if isinstance(ev.get("error"), dict):
+                        msg = str(ev["error"].get("code") or msg)
+                    state["hint"] = f"VidsSave route: sse: {msg}"
+                    _log(f"vidssave sse event: {raw[5:].strip()[:300]}")
+                    return None
     except Exception as exc:  # noqa: BLE001
         state["hint"] = f"VidsSave route: {exc}"
         return None
@@ -629,6 +747,94 @@ def _youtube_id(url):
         url,
     )
     return m.group(1) if m else None
+
+
+def _cobalt(url, workdir, cb, deadline, state):
+    """Tunnel via community cobalt instances (cobalt.directory).
+
+    Keyless public APIs; each instance fetches the video from its own IP, so
+    YouTube's bot-check never sees our server. Tries a handful of instances
+    until one returns a tunnel/redirect URL we can stream.
+    """
+    if time.time() > deadline - 25:
+        return None
+    body = {
+        "url": url,
+        "videoQuality": "1080",
+        "youtubeVideoCodec": "h264",
+        "downloadMode": "auto",
+        "filenameStyle": "basic",
+        "disableMetadata": True,
+        "alwaysProxy": True,  # force a tunnel so bytes flow through their server
+    }
+    last = None
+    for api in _cobalt_instances():
+        if time.time() > deadline - 22:
+            break
+        host = api.split("//", 1)[-1]
+        try:
+            r = requests.post(
+                api + "/",
+                json=body,
+                headers={
+                    "User-Agent": _UA,
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "Origin": api,
+                    "Referer": api + "/",
+                },
+                proxies=_proxies(),
+                timeout=(10, 20),
+            )
+            j = r.json()
+        except Exception as exc:  # noqa: BLE001 - instances come and go
+            last = f"{host}: {exc.__class__.__name__}"
+            _log(f"cobalt {host}: {exc.__class__.__name__}")
+            continue
+        st = j.get("status")
+        target = None
+        if st in ("tunnel", "redirect") and j.get("url"):
+            target = j["url"]
+        elif st == "picker":
+            items = j.get("picker") or []
+            target = next(
+                (it.get("url") for it in items if isinstance(it, dict) and it.get("url")),
+                None,
+            )
+        if not target:
+            err = j.get("error")
+            code = (
+                err.get("code")
+                if isinstance(err, dict)
+                else (str(err) if err else None)
+            ) or f"http {r.status_code}"
+            last = f"{host}: {code}"
+            _log(f"cobalt {host}: {st or 'error'} ({code})")
+            continue
+        cb(8, "Downloading video…")
+        try:
+            with requests.get(
+                target,
+                headers={"User-Agent": _UA, "Referer": api + "/"},
+                proxies=_proxies(),
+                timeout=(10, 60),
+                stream=True,
+            ) as resp:
+                if resp.status_code != 200:
+                    last = f"{host}: file HTTP {resp.status_code}"
+                    _log(f"cobalt {host}: tunnel HTTP {resp.status_code}")
+                    continue
+                path = _save_response(resp, workdir, cb, source_url=target)
+                if path:
+                    return path
+                last = f"{host}: empty file"
+        except Exception as exc:  # noqa: BLE001
+            last = f"{host}: {exc.__class__.__name__}"
+            _log(f"cobalt {host}: fetch {exc.__class__.__name__}")
+            continue
+    if last:
+        state["hint"] = f"Cobalt route: {last}"
+    return None
 
 
 def _ytdlp(url, workdir, cb, clients=None, cookies_path=None, proxy=None, state=None):
@@ -784,7 +990,9 @@ def _invidious(url, workdir, cb, deadline=None, state=None):
                 path = _ffmpeg_fetch(hls, workdir, deadline)
                 if path:
                     return path
-        except Exception:  # noqa: BLE001 - dead instance, try the next one
+            _log(f"mirror {inst}: no working stream")
+        except Exception as exc:  # noqa: BLE001 - dead instance, try the next one
+            _log(f"mirror {inst}: {exc.__class__.__name__}: {str(exc)[:120]}")
             continue
     return None
 

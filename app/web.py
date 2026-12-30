@@ -166,6 +166,33 @@ def api_diag():
         except Exception as exc:  # noqa: BLE001
             mirrors[inst] = type(exc).__name__
     out["mirrors"] = mirrors
+
+    # cobalt tunnel instances — POST only returns a URL (no download), so this
+    # is cheap and shows which tunnels are alive from this server
+    cobalt = {}
+    for api in downloader._cobalt_instances()[:5]:
+        try:
+            r = requests.post(
+                api + "/",
+                json={
+                    "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                    "videoQuality": "1080",
+                    "downloadMode": "auto",
+                    "alwaysProxy": True,
+                },
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": downloader._UA,
+                },
+                timeout=(8, 15),
+                proxies=downloader._proxies(),
+            )
+            j = r.json()
+            cobalt[api] = str(j.get("status") or j.get("error") or r.status_code)[:80]
+        except Exception as exc:  # noqa: BLE001
+            cobalt[api] = type(exc).__name__
+    out["cobalt"] = cobalt
     return jsonify(out)
 
 
