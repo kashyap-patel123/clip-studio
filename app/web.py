@@ -1,6 +1,7 @@
 import os
 import re
 
+import requests
 from flask import (
     Blueprint,
     current_app,
@@ -95,6 +96,70 @@ def _save_cookies(request, job_dir):
     path = os.path.join(job_dir, "cookies.txt")
     cookies.save(path)
     return path
+
+
+def _yt_probe(url, timeout=20):
+    """Ask YouTube what it thinks of us from this server's IP (no download)."""
+    import yt_dlp
+
+    class _Quiet:
+        def debug(self, *a, **k):
+            pass
+
+        info = warning = error = debug
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "socket_timeout": timeout,
+        "retries": 0,
+        "noplaylist": True,
+        "logger": _Quiet(),
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        title = str(info.get("title") or "")[:70]
+        return f"OK — {title}"
+    except Exception as exc:  # noqa: BLE001
+        return f"FAIL — {str(exc)[:350]}"
+
+
+@bp.route("/api/diag")
+def api_diag():
+    """Health probe: what YouTube/mirrors look like FROM THIS SERVER."""
+    out = {
+        "groq_key": bool(config.GROQ_API_KEY),
+        "proxy": config.PROXY_URL or None,
+        "ffmpeg_exists": bool(config.ffmpeg_exe()),
+    }
+    try:
+        import yt_dlp
+
+        out["yt_dlp"] = yt_dlp.version.__version__
+        out["youtube_public"] = _yt_probe(
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        )
+        out["youtube_geo_IN"] = _yt_probe(
+            "https://www.youtube.com/watch?v=knyPiQXfFEs"
+        )
+    except Exception as exc:  # noqa: BLE001
+        out["yt_dlp"] = f"ERR {exc}"
+
+    mirrors = {}
+    for inst in downloader._invidious_instances()[:8]:
+        try:
+            r = requests.get(
+                f"{inst}/api/v1/videos/jNQXAC9IVRw",
+                timeout=8,
+                proxies=downloader._proxies(),
+            )
+            mirrors[inst] = r.status_code
+        except Exception as exc:  # noqa: BLE001
+            mirrors[inst] = type(exc).__name__
+    out["mirrors"] = mirrors
+    return jsonify(out)
 
 
 @bp.route("/api/status/<job_id>")
