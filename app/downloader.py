@@ -798,10 +798,11 @@ def _gendownload(url, workdir, cb, deadline, state):
     cb(3, "Resolving video link…")
     j = None
     last_err = None
-    gd_end = min(deadline - 25, time.time() + 50)  # wall cap: don't starve later routes
-    for attempt, to in ((1, 20), (2, 25)):
+    gd_end = min(deadline - 25, time.time() + 55)  # wall cap: don't starve later routes
+    for attempt, to in ((1, 30), (2, 30)):
         if time.time() > gd_end:
             break
+        t1 = time.time()
         try:
             r = requests.post(
                 "https://gendownload.com/api/extract",
@@ -818,8 +819,11 @@ def _gendownload(url, workdir, cb, deadline, state):
         except Exception as exc:  # noqa: BLE001
             last_err = f"extract {type(exc).__name__}"
             j = None
-            # timeouts hang consistently (e.g. geo checks) — don't retry those
-            if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+            # a real hang (their backend stuck, e.g. geo checks) won't get
+            # faster on retry — only retry fast connection blips
+            if isinstance(exc, (requests.Timeout, requests.ConnectionError)) and (
+                time.time() - t1 >= 10
+            ):
                 break
             continue
         if isinstance(j, dict) and j.get("formats"):
