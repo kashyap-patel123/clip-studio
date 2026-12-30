@@ -50,6 +50,8 @@ _RATE_LIMIT_MSG = (
     "(4) wait 10–30 minutes and retry."
 )
 
+_FETCH_BUDGET_S = 100  # hard cap for the whole link-fetch stage
+
 
 class DownloadError(RuntimeError):
     pass
@@ -72,9 +74,13 @@ def _proxies():
 def download(url, workdir, progress=None, cookies_path=None):
     """Fetch the video into workdir; returns the local file path.
 
-    `progress(pct, stage)` is called with 0..15 (download share of the job).
+    Bounded by a hard time budget so a failing link can never hang the UI:
+    mirrors → yt-dlp → direct file → free-proxy fallback, in an order that
+    favours the fastest route for the given situation.
     """
     url = validate_url(url)
+    deadline = time.time() + _FETCH_BUDGET_S
+    state = {"err": None, "rate": False}
 
     def cb(pct, stage):
         if progress:
@@ -82,53 +88,183 @@ def download(url, workdir, progress=None, cookies_path=None):
 
     cb(1, "Downloading video from link…")
 
-    # 1) yt-dlp handles YouTube / Facebook / Instagram / TikTok / X / etc.
-    last_err = None
-    rate_limited = False
-    for i, clients in enumerate(_CLIENT_ATTEMPTS):
-        try:
-            path = _ytdlp(url, workdir, cb, clients, cookies_path)
-            if path:
-                return path
-        except Exception as exc:  # noqa: BLE001
-            last_err = exc
-            msg = str(exc)
-            hit = "429" in msg or "Too Many" in msg or "403" in msg
-            rate_limited = rate_limited or hit
-            if i < len(_CLIENT_ATTEMPTS) - 1:
-                time.sleep(10 if hit else 2)  # back off hard when throttled
+    is_yt = bool(_youtube_id(url))
+    use_cookies = bool(cookies_path and os.path.exists(cookies_path))
 
-    # 2) YouTube via free public Invidious mirrors (different egress IPs)
-    if _youtube_id(url):
-        try:
-            path = _invidious(url, workdir, cb)
-            if path:
-                return path
-        except Exception:  # noqa: BLE001 - instances come and go
-            pass
+    inv_stage = (lambda: _stage_inv(url, workdir, cb, deadline, state)) if is_yt else None
+    yt_stage = lambda: _stage_ytdlp(url, workdir, cb, cookies_path, deadline, state)
+    direct_stage = (lambda: _stage_direct(url, workdir, cb, state)) if not is_yt else None
+    proxy_stage = lambda: _stage_proxy(url, workdir, cb, deadline, state, cookies_path)
 
-    # 3) direct file URL (e.g. a raw .mp4 link)
-    try:
-        path = _direct(url, workdir, cb)
+    # Without cookies our IP is usually already rate-limited → try mirrors
+    # (third-party egress) first. With cookies yt-dlp normally succeeds fast.
+    if is_yt and not use_cookies:
+        order = [inv_stage, yt_stage]
+    elif is_yt:
+        order = [yt_stage, inv_stage]  # mirrors can still dodge a geo block
+    else:
+        order = [yt_stage]
+    order += [direct_stage, proxy_stage]
+
+    for stage in order:
+        if stage is None:
+            continue
+        if time.time() > deadline - 5:
+            break
+        path = stage()
         if path:
             return path
-    except DownloadError as exc:
-        if "429" in str(exc):
-            raise DownloadError(_RATE_LIMIT_MSG) from exc
-        raise
-    except Exception as exc:  # noqa: BLE001
-        if "429" in str(exc):
-            raise DownloadError(_RATE_LIMIT_MSG) from exc
 
-    if rate_limited:
-        raise DownloadError(_friendly(last_err, rate_limited=True))
-    if last_err:
-        raise DownloadError(_friendly(last_err))
+    if state["rate"] or (state["err"] and "429" in str(state["err"])):
+        raise DownloadError(
+            _friendly(state["err"] or Exception("HTTP 429"), rate_limited=True)
+        )
+    if state["err"]:
+        raise DownloadError(_friendly(state["err"]))
     raise DownloadError(
         "Could not download that link. Use a public video page "
         "(YouTube, Facebook, Instagram, TikTok…) or a direct .mp4 URL — "
         "or upload the video file directly (always works)."
     )
+
+
+def _stage_inv(url, workdir, cb, deadline, state):
+    try:
+        path = _invidious(url, workdir, cb, deadline=deadline)
+        if path:
+            return path
+    except Exception as exc:  # noqa: BLE001 - instances come and go
+        if state["err"] is None:
+            state["err"] = exc
+    return None
+
+
+def _stage_ytdlp(url, workdir, cb, cookies_path, deadline, state):
+    """yt-dlp with client rotation; fails fast once the IP is clearly burned."""
+    consecutive_hits = 0
+    for i, clients in enumerate(_CLIENT_ATTEMPTS):
+        if time.time() > deadline - 8:
+            break
+        try:
+            path = _ytdlp(url, workdir, cb, clients, cookies_path)
+            if path:
+                return path
+        except Exception as exc:  # noqa: BLE001
+            state["err"] = exc
+            msg = str(exc)
+            hit = "429" in msg or "Too Many" in msg or "403" in msg
+            state["rate"] = state["rate"] or hit
+            geo = bool(
+                re.search(r"not made this video available|geo.restrict", msg, re.I)
+            )
+            consecutive_hits = consecutive_hits + 1 if hit else 0
+            if consecutive_hits >= 2:
+                break  # this IP is burned — stop wasting the budget
+            if i < len(_CLIENT_ATTEMPTS) - 1:
+                time.sleep(0 if geo else (6 if hit else 1.5))
+    return None
+
+
+def _stage_direct(url, workdir, cb, state):
+    try:
+        return _direct(url, workdir, cb)
+    except DownloadError as exc:
+        if "429" in str(exc):
+            state["rate"] = True
+        if state["err"] is None and "web page" not in str(exc):
+            state["err"] = exc
+    except Exception as exc:  # noqa: BLE001
+        if "429" in str(exc):
+            state["rate"] = True
+        if state["err"] is None:
+            state["err"] = exc
+    return None
+
+
+def _stage_proxy(url, workdir, cb, deadline, state, cookies_path):
+    """Last resort: one yt-dlp attempt through a free public proxy.
+
+    Proxies are only used WITHOUT cookies — routing your session cookies
+    through random free proxies would expose your account.
+    """
+    if cookies_path or config.PROXY_URL:
+        return None
+    if time.time() > deadline - 25:
+        return None
+    cb(10, "Trying alternate connections…")
+    for proxy in _free_proxies()[:8]:
+        if time.time() > deadline - 12:
+            break
+        if not _proxy_reaches_youtube(proxy):
+            continue
+        try:
+            path = _ytdlp(url, workdir, cb, None, None, proxy=proxy)
+            if path:
+                return path
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if state["err"] is None or "429" in msg:
+                state["err"] = exc
+            state["rate"] = state["rate"] or ("429" in msg or "403" in msg)
+    return None
+
+
+def _free_proxies():
+    """Free public proxies — Indian ones first (they dodge geo blocks too)."""
+    sources = [
+        # Indian proxies first — they dodge geo-restricted uploads too
+        "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/"
+        "proxies/countries/IN/data.txt",
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http"
+        "&country=in&ssl=all&anonymity=all",
+        "https://proxylist.geonode.com/api/proxy-list?limit=40&page=1"
+        "&sort_by=lastChecked&sort_type=desc&country=IN&protocols=http%2Chttps",
+        # general fallbacks
+        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http"
+        "&country=all&ssl=all&anonymity=elite",
+    ]
+    found = []
+    for src in sources:
+        try:
+            r = requests.get(
+                src,
+                headers={"User-Agent": _UA},
+                proxies=_proxies(),
+                timeout=8,
+            )
+            if r.status_code != 200:
+                continue
+            if "geonode" in src:
+                for item in r.json().get("data") or []:
+                    ip, port = item.get("ip"), item.get("port")
+                    if ip and port:
+                        found.append(f"http://{ip}:{port}")
+            else:
+                found.extend(
+                    f"http://{line.strip()}"
+                    for line in r.text.splitlines()
+                    if line.strip()
+                )
+        except Exception:  # noqa: BLE001
+            continue
+        if len(found) >= 25:
+            break
+    return list(dict.fromkeys(found))
+
+
+def _proxy_reaches_youtube(proxy):
+    """4-second probe: can this proxy reach YouTube at all?"""
+    try:
+        r = requests.get(
+            "https://www.youtube.com/generate_204",
+            headers={"User-Agent": _UA},
+            proxies={"http": proxy, "https": proxy},
+            timeout=4,
+        )
+        return r.status_code == 204
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _friendly(err, rate_limited=False):
@@ -170,7 +306,7 @@ def _youtube_id(url):
     return m.group(1) if m else None
 
 
-def _ytdlp(url, workdir, cb, clients=None, cookies_path=None):
+def _ytdlp(url, workdir, cb, clients=None, cookies_path=None, proxy=None):
     import yt_dlp
 
     base = os.path.join(workdir, "source")
@@ -208,10 +344,16 @@ def _ytdlp(url, workdir, cb, clients=None, cookies_path=None):
     }
     if cookies_path and os.path.exists(cookies_path):
         opts["cookiefile"] = cookies_path
-    if config.PROXY_URL:
+    if proxy:
+        opts["proxy"] = proxy
+    elif config.PROXY_URL:
         opts["proxy"] = config.PROXY_URL
+    # use formats that don't require a browser PO-token (datacenter IPs rarely
+    # get one) — otherwise extraction fails even when streams exist
+    extractor_args = {"formats": "missing_pot"}
     if clients:
-        opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        extractor_args["player_client"] = clients
+    opts["extractor_args"] = {"youtube": extractor_args}
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
@@ -247,7 +389,7 @@ def _invidious_instances():
     return hosts[:14]
 
 
-def _invidious(url, workdir, cb):
+def _invidious(url, workdir, cb, deadline=None):
     """Fetch YouTube streams through free public Invidious instances.
 
     Uses each instance's *proxied* `/latest_version?local=true` endpoint so the
@@ -260,14 +402,17 @@ def _invidious(url, workdir, cb):
     cb(3, "Trying public video mirrors…")
 
     for inst in _invidious_instances():
+        if deadline and time.time() > deadline - 5:
+            break
         try:
             data = {}
             try:
+                remaining = 15 if not deadline else int(deadline - time.time())
                 r = requests.get(
                     f"{inst}/api/v1/videos/{vid}",
                     headers={"User-Agent": _UA},
                     proxies=_proxies(),
-                    timeout=20,
+                    timeout=max(4, min(15, remaining)),
                 )
                 if r.status_code == 200:
                     data = r.json()
@@ -295,6 +440,8 @@ def _invidious(url, workdir, cb):
                     if v in available and (a is None or a in available)
                 ]
             for vitag, aitag in plans:
+                if deadline and time.time() > deadline - 8:
+                    break
                 path = _inv_fetch(inst, vid, vitag, aitag, workdir, cb)
                 if path:
                     return path
@@ -323,7 +470,7 @@ def _inv_grab(inst, vid, itag, workdir, tag):
             url,
             headers={"User-Agent": _UA},
             proxies=_proxies(),
-            timeout=90,
+            timeout=45,
             stream=True,
         ) as resp:
             if resp.status_code != 200:
