@@ -47,7 +47,8 @@ _RATE_LIMIT_MSG = (
     "(1) attach your browser cookies.txt below — biggest improvement, "
     "(2) upload the video file instead — always works, "
     "(3) paste a direct .mp4 link, "
-    "(4) wait 10–30 minutes and retry."
+    "(4) wait 10–30 minutes and retry. "
+    "For a detailed server-side report open /api/diag."
 )
 
 _FETCH_BUDGET_S = 100  # hard cap for the whole link-fetch stage
@@ -130,7 +131,9 @@ def download(url, workdir, progress=None, cookies_path=None):
 
 def _stage_inv(url, workdir, cb, deadline, state):
     try:
-        path = _invidious(url, workdir, cb, deadline=deadline)
+        # mirrors get their own sub-budget so they can't eat the whole fetch
+        mirror_deadline = min(deadline, time.time() + 40)
+        path = _invidious(url, workdir, cb, deadline=mirror_deadline)
         if path:
             return path
     except Exception as exc:  # noqa: BLE001 - instances come and go
@@ -140,10 +143,12 @@ def _stage_inv(url, workdir, cb, deadline, state):
 
 
 def _stage_ytdlp(url, workdir, cb, cookies_path, deadline, state):
-    """yt-dlp with client rotation; fails fast once the IP is clearly burned."""
-    consecutive_hits = 0
+    """yt-dlp with client rotation — each client hits a different rate-limit
+    bucket, so a 429 on one says nothing about the next; only the clock stops us."""
+    # reserve the tail of the budget for the proxy fallback when it may run
+    reserve = 30 if (not cookies_path and not config.PROXY_URL) else 8
     for i, clients in enumerate(_CLIENT_ATTEMPTS):
-        if time.time() > deadline - 8:
+        if time.time() > deadline - reserve:
             break
         try:
             path = _ytdlp(url, workdir, cb, clients, cookies_path)
@@ -157,11 +162,8 @@ def _stage_ytdlp(url, workdir, cb, cookies_path, deadline, state):
             geo = bool(
                 re.search(r"not made this video available|geo.restrict", msg, re.I)
             )
-            consecutive_hits = consecutive_hits + 1 if hit else 0
-            if consecutive_hits >= 2:
-                break  # this IP is burned — stop wasting the budget
             if i < len(_CLIENT_ATTEMPTS) - 1:
-                time.sleep(0 if geo else (6 if hit else 1.5))
+                time.sleep(0 if geo else (5 if hit else 1.5))
     return None
 
 
