@@ -805,6 +805,8 @@ def _friendly(err, rate_limited=False):
         return (
             "YouTube wants a signed-in session (bot check). "
             "Attach your browser cookies.txt below — this is exactly the fix. "
+            "No cookies? Set SAVENOW_API_KEY (free test key at "
+            "video-download-api.com) on the server as a fallback. "
             f"Underlying error: {msg}"
         )
     if re.search(
@@ -897,7 +899,9 @@ def _gendownload(url, workdir, cb, deadline, state):
         state["hint"] = "Gendownload: no video formats offered"
         return None
 
-    for f in vids[:3]:
+    # stream TTFB varies a lot (their backend prefetches the file first) —
+    # give it up to 2 minutes; the entry guard bounds how late we may start
+    for f in vids[:2]:
         if time.time() > deadline - 18:
             break
         cb(8, "Downloading video…")
@@ -906,7 +910,7 @@ def _gendownload(url, workdir, cb, deadline, state):
                 f["url"],
                 headers={"User-Agent": _UA, "Referer": "https://gendownload.com/"},
                 proxies=_proxies(),
-                timeout=(8, 60),
+                timeout=(10, 120),
                 stream=True,
             ) as resp:
                 if resp.status_code not in (200, 206):

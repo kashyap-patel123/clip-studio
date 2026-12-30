@@ -451,7 +451,7 @@ def api_testfetch():
             ctype = ""
             stopped = False
             last_err = ""
-            for f in vids[:3]:
+            for f in vids[:2]:
                 try:
                     with requests.get(
                         f["url"],
@@ -460,7 +460,7 @@ def api_testfetch():
                             "Referer": "https://gendownload.com/",
                         },
                         proxies=downloader._proxies(),
-                        timeout=(8, 30),
+                        timeout=(10, 120),
                         stream=True,
                     ) as resp:
                         if resp.status_code not in (200, 206):
