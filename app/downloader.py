@@ -101,6 +101,7 @@ def download(url, workdir, progress=None, cookies_path=None):
         if config.SAVENOW_API_KEY
         else None
     )
+    vidssave_stage = lambda: _vidssave(url, workdir, cb, deadline, state)
 
     # Without cookies our IP is usually already rate-limited → try mirrors
     # (third-party egress) first. With cookies yt-dlp normally succeeds fast.
@@ -110,7 +111,8 @@ def download(url, workdir, progress=None, cookies_path=None):
         order = [yt_stage, inv_stage]  # mirrors can still dodge a geo block
     else:
         order = [yt_stage]
-    order = [savenow_stage] + order if savenow_stage else order
+    head_stages = [s for s in (vidssave_stage, savenow_stage) if s]
+    order = head_stages + order
     order += [direct_stage, proxy_stage]
 
     for stage in order:
@@ -363,6 +365,206 @@ def _savenow(url, workdir, cb, deadline, state):
             return None
         time.sleep(1.5)
     return None  # still running — never resubmit (a new request charges again)
+
+
+# --- Vidssave tunnel (api.vidssave.com): free, keyless, same mechanism the
+# vidssave.com site itself uses; their servers fetch from YouTube for us. ---
+_VS_BASE = "https://api.vidssave.com/api/contentsite_api"
+_VS_SSE = "https://api.vidssave.com/sse/contentsite_api"
+_VS_AUTH = "4c9b7d21"
+_VS_SSE_AUTH = "20250901majwlqo"
+_VS_DOMAIN = "api-ak.vidssave.com"
+_VS_KEY = ("4c9b7d2e" * 3 + "4c9b7d21").encode()  # AES-256 key, 32 bytes
+_VS_HEADERS = {
+    "User-Agent": _UA,
+    "Origin": "https://vidssave.com",
+    "Referer": "https://vidssave.com/",
+    "Content-Type": "application/x-www-form-urlencoded",
+}
+
+
+def _vs_decrypt(payload):
+    """AES-256-CBC + zero padding (their responses are encrypted JSON)."""
+    import base64
+    import json as _json
+
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    raw = base64.b64decode(payload)
+    dec = Cipher(algorithms.AES(_VS_KEY), modes.CBC(_VS_KEY[:16])).decryptor()
+    pt = dec.update(raw) + dec.finalize()
+    return _json.loads(pt.rstrip(b"\x00").decode("utf-8"))
+
+
+def _vs_data(j):
+    """API envelope: decrypt data when it arrives as an encrypted string."""
+    data = j.get("data")
+    if isinstance(data, str):
+        return _vs_decrypt(data)
+    return data
+
+
+def _vs_quality(x):
+    try:
+        return int(str(x.get("quality") or "0").lower().replace("p", ""))
+    except ValueError:
+        return 0
+
+
+def _vidssave(url, workdir, cb, deadline, state):
+    """Free keyless tunnel via Vidssave's public web API."""
+    if time.time() > deadline - 45:
+        return None
+    cb(2, "Resolving video link…")
+    try:
+        r = requests.post(
+            f"{_VS_BASE}/media/parse",
+            data={
+                "hostname": "vidssave.com",
+                "auth": _VS_AUTH,
+                "domain": _VS_DOMAIN,
+                "origin": "source",
+                "link": url,
+                "no_encrypt": "1",
+            },
+            headers=_VS_HEADERS,
+            proxies=_proxies(),
+            timeout=30,
+        )
+        if r.status_code != 200:
+            state["hint"] = f"VidsSave route: HTTP {r.status_code}"
+            return None
+        j = r.json()
+        if j.get("status") != 1:
+            state["hint"] = f"VidsSave route: {j.get('msg') or 'parse failed'}"
+            return None
+        data = _vs_data(j)
+        resources = list((data or {}).get("resources") or [])
+    except Exception as exc:  # noqa: BLE001
+        if state["err"] is None:
+            state["err"] = exc
+        state["hint"] = f"VidsSave route: {exc}"
+        return None
+
+    videos = [x for x in resources if str(x.get("type") or "").lower() == "video"]
+    pool = videos or resources
+    if not pool:
+        state["hint"] = "VidsSave route: no downloadable formats"
+        return None
+    eligible = [x for x in pool if 0 < _vs_quality(x) <= 1080] or pool
+    pick = max(eligible, key=_vs_quality)
+    content = pick.get("resource_content")
+    if not content:
+        state["hint"] = "VidsSave route: missing format token"
+        return None
+
+    if time.time() > deadline - 25:
+        return None
+    cb(5, "Preparing download…")
+    try:
+        r2 = requests.post(
+            f"{_VS_BASE}/media/download",
+            data={
+                "hostname": "vidssave.com",
+                "auth": _VS_AUTH,
+                "domain": _VS_DOMAIN,
+                "request": content,
+                "no_encrypt": "1",
+            },
+            headers=_VS_HEADERS,
+            proxies=_proxies(),
+            timeout=25,
+        )
+        j2 = r2.json()
+        task = _vs_data(j2)
+        task_id = (task or {}).get("task_id")
+        if j2.get("status") != 1 or not task_id:
+            state["hint"] = f"VidsSave route: {j2.get('msg') or 'no task'}"
+            return None
+    except Exception as exc:  # noqa: BLE001
+        state["hint"] = f"VidsSave route: {exc}"
+        return None
+
+    # poll their SSE stream for the ready link
+    from urllib.parse import quote as _quote
+
+    sse_url = (
+        f"{_VS_SSE}/media/download_query?auth={_VS_SSE_AUTH}"
+        f"&domain={_VS_DOMAIN}&task_id={_quote(str(task_id))}"
+        f"&download_domain=vidssave.com&origin=content_site"
+    )
+    cb(7, "Waiting for the file…")
+    link = None
+    poll_until = min(deadline - 12, time.time() + 55)
+    try:
+        with requests.get(
+            sse_url,
+            headers={
+                "User-Agent": _UA,
+                "Referer": "https://vidssave.com/",
+                "Accept": "text/event-stream",
+            },
+            proxies=_proxies(),
+            timeout=(10, 15),
+            stream=True,
+        ) as sse:
+            if sse.status_code == 200:
+                for raw in sse.iter_lines(decode_unicode=True):
+                    if time.time() > poll_until:
+                        break
+                    if not raw or not raw.startswith("data:"):
+                        continue
+                    try:
+                        import json as _json
+
+                        ev = _json.loads(raw[5:].strip())
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if ev.get("download_link"):
+                        link = ev["download_link"]
+                        break
+                    if ev.get("status") in ("failed", "error") or ev.get("error"):
+                        state["hint"] = (
+                            "VidsSave route: "
+                            + str(ev.get("message") or ev.get("error") or "failed")
+                        )
+                        return None
+    except Exception as exc:  # noqa: BLE001
+        state["hint"] = f"VidsSave route: {exc}"
+        return None
+    if not link:
+        state["hint"] = "VidsSave route: timed out waiting for file"
+        return None
+
+    # follow the one-shot redirect to the real file URL
+    try:
+        head = requests.get(
+            link,
+            headers={"User-Agent": _UA, "Referer": "https://vidssave.com/"},
+            proxies=_proxies(),
+            timeout=25,
+            allow_redirects=False,
+        )
+        direct = head.headers.get("Location") or link
+    except Exception:  # noqa: BLE001
+        direct = link
+
+    cb(12, "Downloading video…")
+    try:
+        with requests.get(
+            direct,
+            headers={"User-Agent": _UA, "Referer": "https://vidssave.com/"},
+            proxies=_proxies(),
+            timeout=60,
+            stream=True,
+        ) as resp:
+            if resp.status_code != 200:
+                state["hint"] = f"VidsSave route: file HTTP {resp.status_code}"
+                return None
+            return _save_response(resp, workdir, cb, source_url=direct)
+    except Exception as exc:  # noqa: BLE001
+        state["hint"] = f"VidsSave route: {exc}"
+        return None
 
 
 def _friendly(err, rate_limited=False):
