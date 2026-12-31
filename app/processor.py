@@ -24,6 +24,41 @@ def _parse_intervals(raw):
     return out
 
 
+def _merge_intervals(intervals):
+    """Sort and merge overlapping/adjacent (a, b) spans."""
+    items = sorted((float(a), float(b)) for a, b in intervals if b > a)
+    merged = []
+    for a, b in items:
+        if merged and a <= merged[-1][1] + 0.05:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _random_mutes(duration, count=3, seed=None):
+    """Random short spans inside [0, duration] for auto-mute."""
+    import random
+
+    if duration < 8:
+        return []
+    rng = random.Random(seed)
+    spans = []
+    edge = 1.0
+    for _ in range(int(count)):
+        length = rng.uniform(1.5, 3.0)
+        lo, hi = edge, duration - length - edge
+        if hi <= lo:
+            break
+        for _try in range(24):
+            start = rng.uniform(lo, hi)
+            end = start + length
+            if all(end + 0.6 < a or start - 0.6 > b for a, b in spans):
+                spans.append((start, end))
+                break
+    return spans
+
+
 def _run_ffmpeg(cmd, duration, on_progress, cwd=None):
     proc = subprocess.Popen(
         cmd,
@@ -123,6 +158,17 @@ def process(job_id, video_path, settings, title=""):
         )
     info = (smart or crop)["info"]
     duration = info["duration"]
+
+    # --------------------------------------------------- 1b. auto-mute
+    mute_list = _merge_intervals(_parse_intervals(mute_raw))
+    if settings.get("auto_mute") and info["has_audio"]:
+        n_rand = 3 if clip_len >= 30 else 2
+        if not settings.get("clip_pick"):
+            n_rand = 3
+        random_spans = _random_mutes(duration, count=n_rand)
+        if random_spans:
+            mute_list = _merge_intervals(mute_list + random_spans)
+            mute_raw = ", ".join(f"{a:g}-{b:g}" for a, b in mute_list)
 
     # ---------------------------------------------------------- 2. audio
     transcript = ""
@@ -293,7 +339,7 @@ def process(job_id, video_path, settings, title=""):
 
     if info["has_audio"]:
         audio_filters = []
-        for a, b in _parse_intervals(mute_raw):
+        for a, b in mute_list:
             audio_filters.append(
                 f"volume=enable='between(t,{a},{b})':volume=0"
             )

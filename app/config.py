@@ -23,6 +23,7 @@ DEFAULT_SETTINGS = {
     "footer_enabled": True,
     "subtitles_enabled": True,
     "mute_intervals": [],           # list of (start_sec, end_sec)
+    "auto_mute": True,              # randomly mute a few short spans in the clip
     "clip_pick": True,              # auto-select the most engaging segment
     "clip_length": 60,              # seconds of the best clip to keep
     "smart_crop": False,            # face-following crop (side logos may enter) — centre crop is default

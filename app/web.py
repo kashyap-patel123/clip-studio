@@ -25,6 +25,7 @@ def _settings_from_form(form):
     s["mirror"] = form.get("mirror") == "on"
     s["clip_pick"] = form.get("clip_pick") == "on"
     s["smart_crop"] = form.get("smart_crop") == "on"
+    s["auto_mute"] = form.get("auto_mute") == "on"
     try:
         s["clip_length"] = max(15, min(600, int(form.get("clip_length") or 60)))
     except (TypeError, ValueError):
