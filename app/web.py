@@ -22,7 +22,6 @@ def _settings_from_form(form):
     s["footer_enabled"] = form.get("footer_enabled") == "on"
     s["subtitles_enabled"] = form.get("subtitles_enabled") == "on"
     s["auto_generate_overlays"] = form.get("auto_generate_overlays") == "on"
-    s["mirror"] = form.get("mirror") == "on"
     s["clip_pick"] = form.get("clip_pick") == "on"
     s["smart_crop"] = form.get("smart_crop") == "on"
     try:

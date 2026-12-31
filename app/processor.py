@@ -220,17 +220,12 @@ def process(job_id, video_path, settings, title=""):
         joined = "".join(f"[vs{i}]" for i in range(len(segs)))
         f.append(f"{joined}concat=n={len(segs)}:v=1:a=0[vc]")
         tail = f"[vc]scale={settings['output_width']}:{settings['output_height']}:flags=bicubic"
-        if settings.get("mirror"):
-            tail += ",hflip"
         f.append(tail + "[v0]")
     else:
         tail = (
             f"[0:v]crop={crop['crop_w']}:{crop['crop_h']}:{crop['x']}:{crop['y']},"
             f"scale={settings['output_width']}:{settings['output_height']}:flags=bicubic"
         )
-        if settings.get("mirror"):
-            # flip only the picture; header/footer/subtitles are overlaid afterwards
-            tail += ",hflip"
         f.append(tail + "[v0]")
     last = "v0"
     if header_png:
