@@ -18,6 +18,7 @@ DEFAULT_SETTINGS = {
     "subtitle_language": "en",      # English
     "caption_language": "hi",       # Hindi
     "auto_generate_overlays": True, # auto-generate Hindi header & footer
+    "mirror": True,                 # flip picture; burned-in text regions stay readable
     "header_enabled": True,
     "footer_enabled": True,
     "subtitles_enabled": True,

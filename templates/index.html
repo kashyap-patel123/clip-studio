@@ -56,6 +56,7 @@
         </label>
       </div>
       <div class="checks" style="margin-top:10px">
+        <label class="check"><input type="checkbox" name="mirror" {% if settings.mirror %}checked{% endif %}> Mirror video — flips the picture but keeps on-screen text/logos readable</label>
         <label class="check"><input type="checkbox" name="clip_pick" {% if settings.clip_pick %}checked{% endif %}> Auto-pick the most engaging clip (best moment first)</label>
         <label class="check"><input type="checkbox" name="smart_crop" {% if settings.smart_crop %}checked{% endif %}> Smart crop (follows the speaker — side logos may enter frame)</label>
       </div>

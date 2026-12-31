@@ -201,11 +201,42 @@ def process(job_id, video_path, settings, title=""):
 
     # ---------------------------------------------------------- 6. encode
     progress(60, "Cropping to 1:1 and encoding 1080×1080 MP4…")
+    # when mirroring, detect burned-in text so captions/logos stay readable
+    mirror_on = bool(settings.get("mirror"))
+    protect_png = None
+    if mirror_on:
+        progress(58, "Detecting on-screen text to protect while mirroring…")
+        try:
+            from . import textprotect
+
+            protect_png = textprotect.build_text_protect_mask(
+                video_path, os.path.join(workdir, "text_mask.png")
+            )
+        except Exception:  # noqa: BLE001
+            protect_png = None
+
     cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
            "-progress", "pipe:1", "-nostats", "-i", video_path]
-    inputs_extra = [p for p in (header_png, footer_png) if p]
-    for p in inputs_extra:
-        cmd += ["-i", p]
+    # input indices: 0=video, optional 1=protect mask, then header/footer
+    if mirror_on and protect_png:
+        cmd += ["-i", protect_png]
+    for p in (header_png, footer_png):
+        if p:
+            cmd += ["-i", p]
+
+    in_idx = 1
+    mask_idx = None
+    if mirror_on and protect_png:
+        mask_idx = in_idx
+        in_idx += 1
+    header_idx = None
+    if header_png:
+        header_idx = in_idx
+        in_idx += 1
+    footer_idx = None
+    if footer_png:
+        footer_idx = in_idx
+        in_idx += 1
 
     f = []
     if smart:
@@ -220,20 +251,38 @@ def process(job_id, video_path, settings, title=""):
         joined = "".join(f"[vs{i}]" for i in range(len(segs)))
         f.append(f"{joined}concat=n={len(segs)}:v=1:a=0[vc]")
         tail = f"[vc]scale={settings['output_width']}:{settings['output_height']}:flags=bicubic"
-        f.append(tail + "[v0]")
+        f.append(tail + "[vbase]")
     else:
         tail = (
             f"[0:v]crop={crop['crop_w']}:{crop['crop_h']}:{crop['x']}:{crop['y']},"
             f"scale={settings['output_width']}:{settings['output_height']}:flags=bicubic"
         )
-        f.append(tail + "[v0]")
+        f.append(tail + "[vbase]")
+
+    if mirror_on:
+        if mask_idx is not None:
+            # flip everything; paste original pixels only where text was detected
+            f.append("[vbase]split=2[mflip][mkeep]")
+            f.append("[mflip]hflip[mflipped]")
+            f.append("[mkeep]format=rgba[mrgba]")
+            f.append(
+                f"[{mask_idx}:v]format=gray,"
+                f"scale={settings['output_width']}:{settings['output_height']}:"
+                f"flags=neighbor[mgray]"
+            )
+            f.append("[mrgba][mgray]alphamerge[ma]")
+            f.append("[mflipped][ma]overlay=0:0[v0]")
+        else:
+            f.append("[vbase]hflip[v0]")
+    else:
+        f.append("[vbase]null[v0]")
+
     last = "v0"
-    if header_png:
-        f.append(f"[{last}][1:v]overlay=0:0[vh]")
+    if header_idx is not None:
+        f.append(f"[{last}][{header_idx}:v]overlay=0:0[vh]")
         last = "vh"
-    if footer_png:
-        idx = 2 if header_png else 1
-        f.append(f"[{last}][{idx}:v]overlay=0:H-h[vf]")
+    if footer_idx is not None:
+        f.append(f"[{last}][{footer_idx}:v]overlay=0:H-h[vf]")
         last = "vf"
     if ass_path:
         # run with cwd=workdir so the ass path needs no Windows drive-colon escaping
