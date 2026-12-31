@@ -18,14 +18,14 @@ DEFAULT_SETTINGS = {
     "subtitle_language": "en",      # English
     "caption_language": "hi",       # Hindi
     "auto_generate_overlays": True, # auto-generate Hindi header & footer
-    "mirror": True,                 # horizontal flip of the video (text stays readable)
+    "mirror": False,                # hflip flips ON-SCREEN text/logos too — off by default
     "header_enabled": True,
     "footer_enabled": True,
     "subtitles_enabled": True,
     "mute_intervals": [],           # list of (start_sec, end_sec)
     "clip_pick": True,              # auto-select the most engaging segment
     "clip_length": 60,              # seconds of the best clip to keep
-    "smart_crop": True,             # per-scene speaker-centred crop moments
+    "smart_crop": False,            # face-following crop (side logos may enter) — centre crop is default
     "video_codec": "libx264",
     "crf": 18,
     "container": "mp4",
@@ -60,7 +60,6 @@ SAVENOW_API_KEY = os.environ.get("SAVENOW_API_KEY", "").strip()
 
 WHISPER_LANGUAGE_CODES = {"hi": "hi", "en": "en", "hinglish": None}
 
-# ---------------------------------------------------------------- fonts
 # ---------------------------------------------------------------- fonts
 # Windows fonts locally, bundled Noto/Liberation fonts inside the Docker image
 FONT_DIR = r"C:\Windows\Fonts"
@@ -112,4 +111,4 @@ MAX_OVERLAY_HEIGHT = 210   # never taller than this in the 1080 frame
 
 SUBTITLE_FONT = os.environ.get("SUBTITLE_FONT", "Arial")
 SUBTITLE_FONT_SIZE = 50
-ENCODE_PRESET = os.environ.get("ENCODE_PRESET", "medium")  # use veryfast on 512 MB hosts
+ENCODE_PRESET = os.environ.get("ENCODE_PRESET", "veryfast")  # fast on 512 MB hosts

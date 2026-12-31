@@ -91,23 +91,20 @@ def detect_speaker_center(path, samples=12):
 
 
 def square_crop(video_path, out_w=1080, out_h=1080):
-    """Compute crop size/offset (never stretched) centred on the speaker.
+    """Geometric centre square crop (no face detection — fast, logo-safe).
 
-    Returns dict(crop_w, crop_h, x, y, scale_filter)
+    Landscape videos keep full height and centre horizontally so corner
+    watermarks/logos stay outside the frame; portrait keeps full width.
     """
     info = probe_video(video_path)
     w, h = info["width"], info["height"]
     side = min(w, h)
 
-    cx_n, cy_n = detect_speaker_center(video_path)
-
-    if w >= h:                       # landscape -> crop left/right
-        x = int(round(cx_n * w - side / 2.0))
-        x = max(0, min(x, w - side))
+    if w >= h:                       # landscape -> centre left/right
+        x = (w - side) // 2
         y = 0
-    else:                            # portrait -> crop top/bottom
-        y = int(round(cy_n * h - side / 2.0))
-        y = max(0, min(y, h - side))
+    else:                            # portrait -> centre top/bottom
+        y = (h - side) // 2
         x = 0
 
     return {

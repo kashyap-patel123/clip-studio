@@ -48,54 +48,61 @@ def _audio_profile(path, win=1.0):
 
 
 def _visual_profile(path, win=1.0):
-    """Per-window motion + face presence → list of (t, motion, face) or None."""
+    """Per-window motion + face presence → list of (t, motion, face) or None.
+
+    One ffmpeg pass dumps a small JPEG per window (fast, single decode);
+    motion/face run on those thumbnails — no random video seeks.
+    """
+    import glob
+    import tempfile
+
     import cv2
 
-    cap = cv2.VideoCapture(path)
-    if not cap.isOpened():
-        return None
-    try:
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        duration = frames / fps if fps and frames else 0.0
-        if duration <= 0:
+    from . import config
+
+    ff = config.ffmpeg_exe()
+    fps_expr = f"1/{max(win, 0.5):g}"
+    with tempfile.TemporaryDirectory(prefix="vis_") as td:
+        cmd = [
+            ff, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", path,
+            "-vf", f"fps={fps_expr},scale=320:-2",
+            "-q:v", "6",
+            os.path.join(td, "f%04d.jpg"),
+        ]
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=180)
+        except Exception:  # noqa: BLE001
+            return None
+        files = sorted(glob.glob(os.path.join(td, "f*.jpg")))
+        if not files:
             return None
         cascade = cv2.CascadeClassifier(
             cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         )
         scores = []
         prev = None
-        t = 0.0
-        while t <= duration and len(scores) < 4000:
-            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
-            ok, frame = cap.read()
-            if not ok:
-                break
-            h, w = frame.shape[:2]
-            sw = 160
-            sh = max(1, int(h * sw / max(w, 1)))
-            small = cv2.resize(frame, (sw, sh))
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        for i, fp in enumerate(files):
+            img = cv2.imread(fp, cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                continue
             motion = 0.0
             if prev is not None:
-                motion = float(np.abs(gray.astype(np.int16) - prev.astype(np.int16)).mean())
-            prev = gray
-
+                if img.shape != prev.shape:
+                    img = cv2.resize(img, (prev.shape[1], prev.shape[0]))
+                motion = float(
+                    np.abs(img.astype(np.int16) - prev.astype(np.int16)).mean()
+                )
+            prev = img
             face = 0.0
-            bw = 320
-            bh = max(1, int(h * bw / max(w, 1)))
-            big = cv2.resize(frame, (bw, bh))
-            bg = cv2.equalizeHist(cv2.cvtColor(big, cv2.COLOR_BGR2GRAY))
+            bg = cv2.equalizeHist(img)
             faces = cascade.detectMultiScale(
-                bg, scaleFactor=1.2, minNeighbors=5, minSize=(28, 28)
+                bg, scaleFactor=1.2, minNeighbors=5, minSize=(24, 24)
             )
             if len(faces):
                 face = 1.0
-            scores.append((t, motion, face))
-            t += win
+            scores.append((i * win, motion, face))
         return scores or None
-    finally:
-        cap.release()
 
 
 def pick_best_clip(video_path, clip_seconds, workdir, progress=None):
